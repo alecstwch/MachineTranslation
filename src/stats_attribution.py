@@ -16,20 +16,22 @@ from statsmodels.formula.api import ols
 from src.wmt26_eval import LexicalEvaluator, load_predictions_jsonl
 
 
-def aggregate_all_experiments(eval_dir: str | Path = "outputs/evaluations") -> pd.DataFrame:
+def aggregate_all_experiments(eval_dir: str | Path = "outputs/evaluations", tier: str = "standard") -> pd.DataFrame:
     """Aggregate and deduplicate all evaluated systems across Phases 1–2 into one master table."""
     root = Path(eval_dir)
     rows: dict[str, dict[str, Any]] = {}
-    files = [
-        "exp3_data_results.json",
-        "exp1_genetics_results.json",
-        "exp2_learning_results.json",
-        "exp5_genetics_x_data.json",
-        "exp6_learning_x_data.json",
-        "exp4_genetics_x_learning.json",
+    stems = [
+        "exp3_data_results",
+        "exp1_genetics_results",
+        "exp2_learning_results",
+        "exp5_genetics_x_data",
+        "exp6_learning_x_data",
+        "exp4_genetics_x_learning",
     ]
-    for fname in files:
-        p = root / fname
+    for stem in stems:
+        p = root / f"{stem}_{tier}.json"
+        if not p.exists():
+            p = root / f"{stem}.json"
         if not p.exists():
             continue
         data = json.loads(p.read_text(encoding="utf-8"))

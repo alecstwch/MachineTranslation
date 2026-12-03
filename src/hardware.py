@@ -286,10 +286,8 @@ def save_dual_eval_json(
     payload_with_tag = {**payload, "run_tag": tag}
     serialized = json.dumps(payload_with_tag, indent=2, ensure_ascii=False)
     tagged_path = root / f"{base_stem}_{tag}.json"
-    canonical_path = root / f"{base_stem}.json"
     tagged_path.write_text(serialized, encoding="utf-8")
-    canonical_path.write_text(serialized, encoding="utf-8")
-    return tagged_path, canonical_path
+    return tagged_path, tagged_path
 
 
 def get_bnb_4bit_config(

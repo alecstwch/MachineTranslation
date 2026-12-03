@@ -75,7 +75,8 @@ def main() -> None:
     profile = get_hardware_profile(gpu_id=args.gpu)
     train_df = pd.read_parquet(ROOT / "data/D2.parquet")
     flores_df = pd.read_parquet(ROOT / "data/flores200_devtest.parquet")
-    train_vocab = Counter(w.lower() for t in train_df["tgt"].astype(str) for w in t.split())
+    import re
+    train_vocab = Counter(w.lower() for t in train_df["tgt"].astype(str) for w in re.findall(r"\w+", t))
 
     systems_out: dict[str, Any] = {}
     ood_seg_scores: dict[str, list[float]] = {}
