@@ -87,6 +87,7 @@ class ErrorSpan:
     is_omission: bool = False
 
     def to_dict(self) -> dict[str, Any]:
+        """Convert this error span dataclass into a JSON-serializable dictionary."""
         return asdict(self)
 
 
@@ -361,6 +362,7 @@ class GEMBAESAJudge:
         cache_path: str | Path = "outputs/evaluations/judge_cache.jsonl",
         completion_fn: Callable[[str, str, float, int], str] | None = None,
     ) -> None:
+        """Initialize the two-stage WMT26 GEMBA-ESA LLM judge and optional disk cache."""
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
@@ -371,6 +373,7 @@ class GEMBAESAJudge:
         self._client: Any = None
 
     def _load_cache(self) -> dict[str, str]:
+        """Load previously cached LLM judge responses from disk to avoid redundant API/GPU calls."""
         cache: dict[str, str] = {}
         if self.cache_path.exists():
             with self.cache_path.open("r", encoding="utf-8") as fh:
@@ -383,11 +386,13 @@ class GEMBAESAJudge:
         return cache
 
     def _save_cache_entry(self, key: str, response: str) -> None:
+        """Append a single judge prompt/response pair to the on-disk JSONL cache."""
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         with self.cache_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"key": key, "response": response}, ensure_ascii=False) + "\n")
 
     def _call_llm(self, user_prompt: str, temperature: float, max_tokens: int) -> str:
+        """Send a structured prompt to the configured LLM backend (Ollama or API) and return raw text."""
         cache_key = hashlib.sha256(
             f"{self.model}|{temperature}|{max_tokens}|{user_prompt}".encode("utf-8")
         ).hexdigest()

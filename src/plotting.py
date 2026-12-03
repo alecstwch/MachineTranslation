@@ -18,6 +18,7 @@ sns.set_theme(style="whitegrid", context="notebook")
 
 
 def _ensure_parent(path: str | Path) -> Path:
+    """Create parent directories for an output figure path if they do not exist yet."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     return p

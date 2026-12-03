@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 
 def main() -> None:
+    """Run WMT26 Cross-Family Surrogate Gold Meta-Evaluation (Task 1 MPP, Task 2 PDP/SPA, Task 3 MCC, and Fig. 4 sweep)."""
     parser = argparse.ArgumentParser(description="WMT26 Cross-Family Surrogate Gold Meta-Evaluation")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

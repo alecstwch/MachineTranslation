@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 def main() -> None:
+    """Run Experiment 7 (Grand Synthesis): aggregate all 24 systems, fit Multi-Way ANOVA + Shapley R2, and mine AGGREE cases."""
     parser = argparse.ArgumentParser(description="Exp 7: Grand Synthesis, Attribution & Edge Benchmark")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

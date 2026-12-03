@@ -29,6 +29,7 @@ _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
 
 
 def _span_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> int:
+    """Compute character-level overlap length between two error spans."""
     if a_start < 0 or b_start < 0 or a_end <= a_start or b_end <= b_start:
         return 0
     return max(0, min(a_end, b_end) - max(a_start, b_start))
@@ -164,6 +165,7 @@ def compute_screen_pdp(
 
 
 def _one_sided_perm_pvalue(diff_vec: np.ndarray, rng: np.random.Generator, n_resamples: int) -> float:
+    """Compute one-sided paired permutation p-value testing if system A outperforms system B."""
     obs = float(np.mean(diff_vec))
     signs = rng.choice([-1.0, 1.0], size=(n_resamples, len(diff_vec)))
     perm_means = (signs * diff_vec[None, :]).mean(axis=1)
@@ -361,6 +363,7 @@ def word_frequency_bucket_f1(
     fn: dict[str, int] = {b[0]: 0 for b in buckets}
 
     def _bucket_of(word: str) -> str:
+        """Map a target word to its training-corpus frequency bucket (OOV, 1-4, 5-19, 20-99, 100+)."""
         c = int(train_vocab_counts.get(word, 0))
         for label, lo, hi in buckets:
             if lo <= c <= hi:

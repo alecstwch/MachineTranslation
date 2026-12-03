@@ -48,6 +48,7 @@ def _dry_run_predictions(
     with_bridge: bool = False,
     with_harness: bool = False,
 ) -> list[dict[str, Any]]:
+    """Generate deterministic synthetic predictions for fast offline pipeline smoke tests."""
     recs = []
     for i, row in test_df.reset_index(drop=True).iterrows():
         src = str(row["src"])
@@ -75,6 +76,7 @@ def _dry_run_predictions(
 
 
 def main() -> None:
+    """Run Experiment 2 (Learning): step through L0 -> L1 -> L2 -> L3 -> L3+H1 on fixed M2 and D2."""
     parser = argparse.ArgumentParser(description="Exp 2 (Learning): L0->L1->L2->L3->L3+H1 on fixed M2, D2")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

@@ -85,6 +85,7 @@ def _fallback_bg_ro_smoke_pools() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
 
 
 def main() -> None:
+    """Run Phase 0: build deduplicated D1/D2/D3 datasets, test splits, 5 WMT26 challenge sets, and lexical sanity checks."""
     parser = argparse.ArgumentParser(description="Phase 0 Data Curation & WMT26 Evaluator Sanity Check")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

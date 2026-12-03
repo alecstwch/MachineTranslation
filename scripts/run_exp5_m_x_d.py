@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 def _two_way_anova(df: pd.DataFrame, f1: str, f2: str, target: str = "cesa") -> dict[str, Any]:
+    """Fit a Type-II Two-Way OLS ANOVA and return F-statistics, p-values, and partial eta-squared."""
     model = ols(f"{target} ~ C({f1}) + C({f2}) + C({f1}):C({f2})", data=df).fit()
     table = sm.stats.anova_lm(model, typ=2)
     ss_resid = float(table.loc["Residual", "sum_sq"]) if "Residual" in table.index else 1e-8
@@ -48,6 +49,7 @@ def _two_way_anova(df: pd.DataFrame, f1: str, f2: str, target: str = "cesa") -> 
 
 
 def main() -> None:
+    """Run Experiment 5 (Genetics x Environment): 3x3 interaction grid (M1/M2/M3 x D1/D2/D3) on fixed L1."""
     parser = argparse.ArgumentParser(description="Exp 5 (Combo 1+3): Model x Data interaction")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

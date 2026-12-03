@@ -65,6 +65,7 @@ def _evaluate_predictions(
     judge_limit: int,
     run_neural: bool,
 ) -> dict[str, Any]:
+    """Score a list of translation records with lexical, neural (BERTScore/COMET), and WMT26 judge metrics."""
     srcs = [r["src"] for r in recs]
     hyps = [r["hyp"] for r in recs]
     refs = [r["ref"] for r in recs]
@@ -107,6 +108,7 @@ def _evaluate_predictions(
 
 
 def main() -> None:
+    """Run Experiment 3 (Environment): compare D1 (raw), D2 (cleaned), and D3 (LaBSE+TTR gold) on fixed M2 and L1."""
     parser = argparse.ArgumentParser(description="Exp 3 (Environment): D1 vs D2 vs D3 on fixed M2, L1")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

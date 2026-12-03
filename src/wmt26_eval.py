@@ -76,6 +76,7 @@ class LexicalEvaluator:
     """WMT26 Section 4.2.2 SacreBLEU evaluator (BLEU, spBLEU, chrF, chrF++)."""
 
     def __init__(self, include_spbleu: bool = True) -> None:
+        """Initialize SacreBLEU lexical metrics (BLEU, optional spBLEU, WMT26 chrF, and chrF++)."""
         self.include_spbleu = include_spbleu
         self._bleu = sacrebleu.metrics.BLEU(tokenize="13a", smooth_method="exp")
         self._chrf = sacrebleu.metrics.CHRF(char_order=6, word_order=0, beta=2, whitespace=False)
@@ -150,11 +151,13 @@ class SerializedNeuralEvaluator:
         batch_size: int = 16,
         enabled_metrics: Sequence[str] = ("bertscore", "comet22", "cometkiwi22"),
     ) -> None:
+        """Configure serialized neural evaluation (one metric loaded into GPU VRAM at a time)."""
         self.gpu_id = gpu_id
         self.batch_size = batch_size
         self.enabled_metrics = tuple(m.lower() for m in enabled_metrics)
 
     def _score_bertscore(self, hyps: Sequence[str], refs: Sequence[str]) -> list[float]:
+        """Compute segment-level multilingual BERTScore F1 using xlm-roberta-large embeddings."""
         import torch
         from bert_score import score as bert_score_fn
 
@@ -177,6 +180,7 @@ class SerializedNeuralEvaluator:
         hyps: Sequence[str],
         refs: Sequence[str] | None = None,
     ) -> list[float]:
+        """Load a COMET checkpoint, adapt XLM-R outputs for transformers 5.x, and score all segments."""
         import torch
         from comet import download_model, load_from_checkpoint
 
@@ -189,6 +193,7 @@ class SerializedNeuralEvaluator:
             _orig_fwd = model.encoder.model.forward
 
             def _compat_fwd(*args: Any, **kwargs: Any) -> Any:
+                """Pad transformers 5.x 2-tuple encoder outputs into the 3-tuple expected by unbabel-comet."""
                 out = _orig_fwd(*args, **kwargs)
                 if isinstance(out, tuple) and len(out) == 2:
                     return (out[0], None, out[1])

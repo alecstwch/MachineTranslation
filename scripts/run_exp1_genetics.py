@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 
 def _dry_run_predictions(test_df: pd.DataFrame, quality_level: float, out_jsonl: Path) -> list[dict[str, Any]]:
+    """Generate deterministic synthetic predictions for fast offline pipeline smoke tests."""
     recs = []
     for i, row in test_df.reset_index(drop=True).iterrows():
         ref = str(row.get("ref", row.get("tgt", "")))
@@ -60,6 +61,7 @@ def _dry_run_predictions(test_df: pd.DataFrame, quality_level: float, out_jsonl:
 
 
 def main() -> None:
+    """Run Experiment 1 (Genetics): compare M1 (NLLB-200), M2 (Qwen2.5), and M3 (Gemma 4) on fixed D2 and L1."""
     parser = argparse.ArgumentParser(description="Exp 1 (Genetics): M1 vs M2 vs M3 on fixed D2, L1")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

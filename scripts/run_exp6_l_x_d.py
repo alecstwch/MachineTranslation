@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 def main() -> None:
+    """Run Experiment 6 (Learning x Environment): 3x3 interaction grid (L1/L2/L3 x D1/D2/D3) on fixed M2."""
     parser = argparse.ArgumentParser(description="Exp 6 (Combo 2+3): Recipe x Data interaction on M2")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")

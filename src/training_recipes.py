@@ -181,6 +181,7 @@ def _train_peft_sft(
             ds = Dataset.from_pandas(rows[["src", "tgt"]].reset_index(drop=True))
 
             def _tok_seq2seq(batch: dict[str, list[str]]) -> dict[str, Any]:
+                """Tokenize Bulgarian source and Romanian target pairs for Seq2Seq (NLLB-200) training."""
                 inputs = tokenizer(batch["src"], max_length=max_len, truncation=True, padding="max_length")
                 labels = tokenizer(text_target=batch["tgt"], max_length=max_len, truncation=True, padding="max_length")
                 inputs["labels"] = labels["input_ids"]
@@ -237,6 +238,7 @@ def _train_peft_sft(
             ds = Dataset.from_dict({"text": texts})
 
             def _tok_causal(batch: dict[str, list[str]]) -> dict[str, Any]:
+                """Tokenize prompt+translation text and mask `<pad>` tokens with -100 so loss ignores padding."""
                 enc = tokenizer(batch["text"], max_length=max_len, truncation=True, padding="max_length")
                 enc["labels"] = [
                     [(-100 if m == 0 else tid) for tid, m in zip(ids, mask)]

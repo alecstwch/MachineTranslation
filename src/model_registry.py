@@ -44,6 +44,7 @@ class ModelSpec:
     needs_fp32_norm_guard_on_v100: bool = False
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this model specification to a plain JSON-friendly dictionary."""
         return asdict(self)
 
 
