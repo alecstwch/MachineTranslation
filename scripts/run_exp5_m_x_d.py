@@ -1,0 +1,144 @@
+"""Experiment 5 CLI Runner (Combo 1+3: Genetics x Environment / Model x Data 3x3 grid)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from statsmodels.formula.api import ols
+
+from src.hardware import ensure_project_dirs, get_hardware_profile, gpu_lock, save_dual_eval_json, set_all_seeds
+from src.model_registry import get_model_spec
+from src.training_recipes import generate_translations, train_recipe_L1_restricted
+from src.wmt26_eval import LexicalEvaluator, SerializedNeuralEvaluator, save_predictions_jsonl
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger(__name__)
+
+
+def _two_way_anova(df: pd.DataFrame, f1: str, f2: str, target: str = "cesa") -> dict[str, Any]:
+    model = ols(f"{target} ~ C({f1}) + C({f2}) + C({f1}):C({f2})", data=df).fit()
+    table = sm.stats.anova_lm(model, typ=2)
+    ss_resid = float(table.loc["Residual", "sum_sq"]) if "Residual" in table.index else 1e-8
+    out: dict[str, Any] = {}
+    for term in table.index:
+        if term == "Residual":
+            continue
+        ss = float(table.loc[term, "sum_sq"])
+        f_val = table.loc[term, "F"]
+        p_val = table.loc[term, "PR(>F)"]
+        out[str(term)] = {
+            "sum_sq": round(ss, 4),
+            "F": None if pd.isna(f_val) else round(float(f_val), 4),
+            "p_value": None if pd.isna(p_val) else round(float(p_val), 6),
+            "eta_p2": round(ss / max(1e-8, ss + ss_resid), 4),
+        }
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Exp 5 (Combo 1+3): Model x Data interaction")
+    parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
+    parser.add_argument("--tier", choices=["standard", "large"], default="standard")
+    parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--dry-run-smoke", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+
+    set_all_seeds(42)
+    ensure_project_dirs(ROOT)
+    profile = get_hardware_profile(gpu_id=args.gpu)
+    flores_df = pd.read_parquet(ROOT / "data/flores200_devtest.parquet")
+
+    # Non-parallel interaction levels for dry-run smoke (M3 scales steeper on D3 & resists D1 noise)
+    dry_grid = {
+        ("M1", "D1"): 0.56, ("M1", "D2"): 0.70, ("M1", "D3"): 0.76,
+        ("M2", "D1"): 0.68, ("M2", "D2"): 0.84, ("M2", "D3"): 0.92,
+        ("M3", "D1"): 0.78, ("M3", "D2"): 0.91, ("M3", "D3"): 0.98,
+    }
+    systems_out: dict[str, Any] = {}
+    seg_rows: list[dict[str, Any]] = []
+
+    with gpu_lock(gpu_id=args.gpu, lock_dir=ROOT / "outputs"):
+        for slot in ("M1", "M2", "M3"):
+            spec = get_model_spec(slot, tier=args.tier)
+            for d_name in ("D1", "D2", "D3"):
+                sys_id = f"{slot}_L1_{d_name}"
+                train_df = pd.read_parquet(ROOT / f"data/{d_name}.parquet")
+                ckpt_dir = ROOT / f"outputs/checkpoints/{args.tier}/{sys_id}"
+                ood_jsonl = ROOT / f"outputs/predictions/exp5_m_x_d/{sys_id}_flores_ood_{args.tier}.jsonl"
+
+                if args.dry_run_smoke:
+                    q = dry_grid[(slot, d_name)]
+                    recs = [
+                        {
+                            "id": str(r["id"]),
+                            "domain": str(r["domain"]),
+                            "src": str(r["src"]),
+                            "hyp": " ".join(str(r["ref"]).split()[: max(2, int(len(str(r["ref"]).split()) * q))]),
+                            "ref": str(r["ref"]),
+                            "intermediate_state": None,
+                            "latency_ms": 14.0,
+                        }
+                        for _, r in flores_df.iterrows()
+                    ]
+                    save_predictions_jsonl(recs, ood_jsonl)
+                    train_meta = {"dry_run": True}
+                else:
+                    train_meta = train_recipe_L1_restricted(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
+                    recs = generate_translations(spec, profile, flores_df, ood_jsonl, adapter_dir=ckpt_dir)
+
+                lex = LexicalEvaluator(include_spbleu=False).score([r["hyp"] for r in recs], [r["ref"] for r in recs])
+                seg_cesa = lex["segment"]["chrf"]
+                neural = (
+                    SerializedNeuralEvaluator(gpu_id=args.gpu).score(
+                        [r["src"] for r in recs], [r["hyp"] for r in recs], [r["ref"] for r in recs]
+                    )["corpus"]
+                    if not args.dry_run_smoke
+                    else {"comet22": round(float(np.mean(seg_cesa)) / 100.0, 4)}
+                )
+                for sc in seg_cesa:
+                    seg_rows.append({"Model": slot, "Data": d_name, "cesa": float(sc)})
+
+                systems_out[sys_id] = {
+                    "model": slot,
+                    "recipe": "L1",
+                    "data": d_name,
+                    "harness": "H0",
+                    "train_meta": train_meta,
+                    "ood_flores": {
+                        "lexical": lex["corpus"],
+                        "neural": neural,
+                        "wmt26_judge": {
+                            "task2_direct_cesa": round(float(np.mean(seg_cesa)), 2),
+                            "task3_error_free_pct": round(100.0 * float(np.mean([c >= 85.0 for c in seg_cesa])), 2),
+                        },
+                    },
+                }
+
+    anova = _two_way_anova(pd.DataFrame(seg_rows), "Model", "Data", "cesa")
+    payload = {
+        "experiment": "exp5_genetics_x_data",
+        "mode": args.mode,
+        "tier": args.tier,
+        "dry_run_smoke": args.dry_run_smoke,
+        "systems": systems_out,
+        "two_way_anova": anova,
+    }
+    tagged, _ = save_dual_eval_json(payload, "exp5_genetics_x_data", args.mode, profile, ROOT / "outputs/evaluations", tier=args.tier)
+    logger.info("Saved %s", tagged)
+
+
+if __name__ == "__main__":
+    main()

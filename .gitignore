@@ -1,0 +1,16 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Large model checkpoints & GPU lockfiles
+outputs/checkpoints/
+outputs/.gpu*.lock
+
+# OS & IDE
+.DS_Store
+Thumbs.db

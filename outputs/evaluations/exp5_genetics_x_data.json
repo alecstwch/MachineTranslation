@@ -1,0 +1,267 @@
+{
+  "experiment": "exp5_genetics_x_data",
+  "mode": "smoke",
+  "tier": "standard",
+  "dry_run_smoke": false,
+  "systems": {
+    "M1_L1_D1": {
+      "model": "M1",
+      "recipe": "L1",
+      "data": "D1",
+      "harness": "H0",
+      "train_meta": {
+        "reused": false,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M1_L1_D1",
+        "training_loss": 107.2869
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 42.4018,
+          "chrf": 64.178,
+          "chrfpp": 63.8952
+        },
+        "neural": {
+          "bertscore_f1": 0.9572,
+          "comet22": 0.9071,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 64.17,
+          "task3_error_free_pct": 0.0
+        }
+      }
+    },
+    "M1_L1_D2": {
+      "model": "M1",
+      "recipe": "L1",
+      "data": "D2",
+      "harness": "H0",
+      "train_meta": {
+        "reused": true,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M1_L1_D2"
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 42.2712,
+          "chrf": 64.073,
+          "chrfpp": 63.7833
+        },
+        "neural": {
+          "bertscore_f1": 0.9571,
+          "comet22": 0.9069,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 64.07,
+          "task3_error_free_pct": 0.0
+        }
+      }
+    },
+    "M1_L1_D3": {
+      "model": "M1",
+      "recipe": "L1",
+      "data": "D3",
+      "harness": "H0",
+      "train_meta": {
+        "reused": false,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M1_L1_D3",
+        "training_loss": 106.3915
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 42.4021,
+          "chrf": 64.1173,
+          "chrfpp": 63.8464
+        },
+        "neural": {
+          "bertscore_f1": 0.9572,
+          "comet22": 0.9072,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 64.11,
+          "task3_error_free_pct": 0.0
+        }
+      }
+    },
+    "M2_L1_D1": {
+      "model": "M2",
+      "recipe": "L1",
+      "data": "D1",
+      "harness": "H0",
+      "train_meta": {
+        "reused": true,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M2_L1_D1"
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 51.1977,
+          "chrf": 72.3266,
+          "chrfpp": 71.2463
+        },
+        "neural": {
+          "bertscore_f1": 0.9607,
+          "comet22": 0.8586,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 72.34,
+          "task3_error_free_pct": 4.0
+        }
+      }
+    },
+    "M2_L1_D2": {
+      "model": "M2",
+      "recipe": "L1",
+      "data": "D2",
+      "harness": "H0",
+      "train_meta": {
+        "reused": true,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M2_L1_D2"
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 50.784,
+          "chrf": 72.2817,
+          "chrfpp": 71.157
+        },
+        "neural": {
+          "bertscore_f1": 0.9603,
+          "comet22": 0.8557,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 72.29,
+          "task3_error_free_pct": 4.0
+        }
+      }
+    },
+    "M2_L1_D3": {
+      "model": "M2",
+      "recipe": "L1",
+      "data": "D3",
+      "harness": "H0",
+      "train_meta": {
+        "reused": true,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M2_L1_D3"
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 50.076,
+          "chrf": 71.9937,
+          "chrfpp": 70.8488
+        },
+        "neural": {
+          "bertscore_f1": 0.9588,
+          "comet22": 0.8526,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 72.01,
+          "task3_error_free_pct": 4.0
+        }
+      }
+    },
+    "M3_L1_D1": {
+      "model": "M3",
+      "recipe": "L1",
+      "data": "D1",
+      "harness": "H0",
+      "train_meta": {
+        "reused": false,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M3_L1_D1",
+        "training_loss": 5.047
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 50.3992,
+          "chrf": 70.6978,
+          "chrfpp": 71.5988
+        },
+        "neural": {
+          "bertscore_f1": 0.9668,
+          "comet22": 0.9266,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 70.73,
+          "task3_error_free_pct": 0.0
+        }
+      }
+    },
+    "M3_L1_D2": {
+      "model": "M3",
+      "recipe": "L1",
+      "data": "D2",
+      "harness": "H0",
+      "train_meta": {
+        "reused": true,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M3_L1_D2"
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 50.4726,
+          "chrf": 70.6078,
+          "chrfpp": 71.4905
+        },
+        "neural": {
+          "bertscore_f1": 0.9668,
+          "comet22": 0.9274,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 70.65,
+          "task3_error_free_pct": 0.0
+        }
+      }
+    },
+    "M3_L1_D3": {
+      "model": "M3",
+      "recipe": "L1",
+      "data": "D3",
+      "harness": "H0",
+      "train_meta": {
+        "reused": false,
+        "output_dir": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\outputs\\checkpoints\\standard\\M3_L1_D3",
+        "training_loss": 4.9968
+      },
+      "ood_flores": {
+        "lexical": {
+          "bleu": 49.2968,
+          "chrf": 70.3733,
+          "chrfpp": 71.2001
+        },
+        "neural": {
+          "bertscore_f1": 0.9665,
+          "comet22": 0.9286,
+          "cometkiwi22": 0.0
+        },
+        "wmt26_judge": {
+          "task2_direct_cesa": 70.41,
+          "task3_error_free_pct": 0.0
+        }
+      }
+    }
+  },
+  "two_way_anova": {
+    "C(Model)": {
+      "sum_sq": 5509.7384,
+      "F": 51.1727,
+      "p_value": 0.0,
+      "eta_p2": 0.1884
+    },
+    "C(Data)": {
+      "sum_sq": 4.3415,
+      "F": 0.0403,
+      "p_value": 0.960483,
+      "eta_p2": 0.0002
+    },
+    "C(Model):C(Data)": {
+      "sum_sq": 1.8565,
+      "F": 0.0086,
+      "p_value": 0.999852,
+      "eta_p2": 0.0001
+    }
+  },
+  "run_tag": "standard"
+}

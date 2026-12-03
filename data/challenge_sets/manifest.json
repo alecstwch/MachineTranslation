@@ -1,0 +1,21 @@
+{
+  "mode": "smoke",
+  "files": {
+    "qebreak": {
+      "path": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\data\\challenge_sets\\qebreak.parquet",
+      "n_items": 12
+    },
+    "gambit_plus": {
+      "path": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\data\\challenge_sets\\gambit_plus.parquet",
+      "n_items": 12
+    },
+    "ligatur": {
+      "path": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\data\\challenge_sets\\ligatur.parquet",
+      "n_items": 12
+    },
+    "fece": {
+      "path": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\data\\challenge_sets\\fece.parquet",
+      "n_items": 12
+    }
+  }
+}

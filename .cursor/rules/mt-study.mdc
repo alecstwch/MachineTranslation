@@ -1,0 +1,17 @@
+---
+description: Core governance, hardware safety (RTX 4070 bf16 vs V100 fp16), WMT26 evaluation invariants, and parallel PROGRESS.json locking for the Bulgarian-to-Romanian MT Nature-Nurture-Environment study.
+globs:
+  - "**/*"
+alwaysApply: true
+---
+
+# Cursor Agent Governance — MT Nature-Nurture-Environment Study
+
+You are operating as a parallel/fallback coding agent inside Cursor alongside the Antigravity plugin.
+
+1. **Read `AGENTS.md` in full** before taking any action; it is the single source of truth for hardware profiles, WMT26 evaluation specs, hyperparameter fairness, and coding rules.
+2. **Read `PROGRESS.json` before editing any file.** Claim only a step whose `"depends_on"` are all `"done"` and whose `"files_owned"` do not overlap with any currently `"in_progress"` step. Prefer **Track B** steps (or any unclaimed step assigned by the user) when running in parallel with Antigravity.
+3. **Never hardcode `bf16=True` or `flash_attention_2`** — this project runs on both an RTX 4070 Mobile (8 GB, `bf16`) and a 3× V100 workstation (32 GB each, `fp16` only). Always use `src/hardware.py:get_hardware_profile()`.
+4. **Respect GPU locking:** For any step with `"gpu_required": true`, acquire the GPU lock via `src/hardware.py:gpu_lock(gpu_id)` and always call `flush_vram()` between models.
+5. **Do not mark a step `"done"`** in `PROGRESS.json` until its exact `"exit_gate_cmd"` passes with exit code `0`.
+6. **Never edit** `prompt.md` or `2026.wmt-main.49.pdf`.

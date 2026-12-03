@@ -1,0 +1,19 @@
+{
+  "exact_match_corpus": {
+    "bleu": 100.0,
+    "chrf": 100.0,
+    "chrfpp": 100.0
+  },
+  "corrupted_corpus": {
+    "bleu": 9.0718,
+    "chrf": 31.6636,
+    "chrfpp": 31.7081
+  },
+  "signatures": {
+    "bleu": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+    "chrf": "nrefs:1|case:mixed|eff:yes|nc:6|nw:0|space:no|version:2.6.0",
+    "chrfpp": "nrefs:1|case:mixed|eff:yes|nc:6|nw:2|space:no|version:2.6.0"
+  },
+  "monotonicity_ok": true,
+  "run_tag": "smoke_4070rtx"
+}
