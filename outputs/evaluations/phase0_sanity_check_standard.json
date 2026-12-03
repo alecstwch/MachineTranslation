@@ -15,5 +15,5 @@
     "chrfpp": "nrefs:1|case:mixed|eff:yes|nc:6|nw:2|space:no|version:2.6.0"
   },
   "monotonicity_ok": true,
-  "run_tag": "smoke_4070rtx"
+  "run_tag": "standard"
 }

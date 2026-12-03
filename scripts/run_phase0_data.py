@@ -55,8 +55,16 @@ def _fallback_bg_ro_smoke_pools() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
     clean = pd.DataFrame(
         [
             {
-                "src": f"Парламентът обсъди {vocab_bg[i % 18]} и {vocab_bg[(i * 5 + 2) % 18]} през 2026 година номер {i}.",
-                "tgt": f"Parlamentul a discutat despre {vocab_ro[i % 18]} și {vocab_ro[(i * 5 + 2) % 18]} în anul 2026 numărul {i}.",
+                "src": (
+                    f"Учени и изследователи обсъдиха нов доклад за {vocab_bg[i % 18]} номер {i}."
+                    if i < 2
+                    else f"Парламентът обсъди {vocab_bg[i % 18]} и {vocab_bg[(i * 5 + 2) % 18]} през 2026 година номер {i}."
+                ),
+                "tgt": (
+                    f"Cercetătorii au discutat un nou raport despre {vocab_ro[i % 18]} numărul {i}."
+                    if i < 2
+                    else f"Parlamentul a discutat despre {vocab_ro[i % 18]} și {vocab_ro[(i * 5 + 2) % 18]} în anul 2026 numărul {i}."
+                ),
                 "provenance": "europarl_fallback",
             }
             for i in range(250)

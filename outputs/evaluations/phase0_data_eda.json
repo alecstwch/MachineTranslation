@@ -76,5 +76,5 @@
     "ligatur": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\data\\challenge_sets\\ligatur.parquet",
     "fece": "C:\\Users\\Alecs\\Documents\\FMI 2025-2027\\an2\\sem1\\MachineTranslation\\Labs\\personal project\\data\\challenge_sets\\fece.parquet"
   },
-  "run_tag": "smoke_4070rtx"
+  "run_tag": "standard"
 }
