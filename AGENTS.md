@@ -34,14 +34,14 @@ This codebase targets **two distinct GPU architectures** and MUST auto-detect th
 
 | Profile | Hardware | Precision (`compute_dtype`) | Attention Backend | Default Mode |
 | :--- | :--- | :--- | :--- | :--- |
-| **`LAPTOP_RTX4070_8GB`** | Ryzen AI 9 HX 370 (12c, 64 GB RAM) + RTX 4070 Mobile (8 GB VRAM, SM 8.9) | `torch.bfloat16` (`bf16=True, fp16=False`) + 4-bit NF4 double quant | `sdpa` | `--mode smoke` (200 train rows, 50 val/test, 10 steps) |
-| **`WORKSTATION_3xV100_32GB`** | AMD Threadripper (32c, 128 GB RAM) + 3× NVIDIA V100 (32 GB VRAM each, SM 7.0) | **`torch.float16` (`fp16=True, bf16=False`)** — **V100 DOES NOT SUPPORT `bf16` OR FlashAttention-2!** | `eager` / `sdpa` (NEVER `flash_attention_2`) | `--mode full` (full datasets, parallel `CUDA_VISIBLE_DEVICES=0,1,2`) |
+| **`LAPTOP_RTX4070_8GB`** | Ryzen AI 9 HX 370 (12c, 64 GB RAM) + RTX 4070 Mobile (8 GB VRAM, SM 8.9) | `torch.bfloat16` (`bf16=True, fp16=False`) + 4-bit NF4 double quant | `sdpa` (`eager` for `M3`) | `--mode smoke` (`_standard`: 400/200/100, 50 test) & `--mode medium` (`_medium`: 6,000/3,000/1,500, 250 test, 2 epochs) |
+| **`WORKSTATION_3xV100_32GB`** | AMD Threadripper (32c, 128 GB RAM) + 3× NVIDIA V100 (32 GB VRAM each, SM 7.0) | **`torch.float16` (`fp16=True, bf16=False`)** — **V100 DOES NOT SUPPORT `bf16` OR FlashAttention-2!** | `eager` / `sdpa` (NEVER `flash_attention_2`) | `--mode full` (`_large`: 30k/15k/7.5k, 1,012 test, parallel `CUDA_VISIBLE_DEVICES=0,1,2`) |
 
 **Hard Rules:**
 - **NEVER hardcode `bf16=True` or `flash_attention_2`.** Always query `get_hardware_profile()` from `src/hardware.py`.
 - **V100 Gemma 4 Stability Guard:** When running Gemma 4 (`M3`) under `float16` on SM 7.0 (V100), upcast RMSNorm / LayerNorm and `lm_head` / logit softcapping computations to `float32` (or use `bnb_4bit_compute_dtype=torch.float32` if `fp16` overflows) to prevent `NaN` loss.
 - **Strict Serialized VRAM Hygiene:** Never hold an MT model, `COMET-22`, `BERTScore`, and an LLM Judge in VRAM simultaneously. Always follow: `Load -> Compute -> Write .jsonl/.json to disk -> flush_vram()`.
-- **CLI-First, Notebook-Thin Pattern:** All GPU training, inference, and heavy scoring live in `scripts/run_*.py` (accepting `--mode smoke|full --tier standard|large --gpu <id>`). Jupyter notebooks (`notebooks/00..07_*.ipynb`) set `RUN_IN_NOTEBOOK = False` by default and load cached artifacts from `outputs/` so they execute and render in `<30s`.
+- **CLI-First, Notebook-Thin Pattern:** All GPU training, inference, and heavy scoring live in `scripts/run_*.py` (accepting `--mode smoke|medium|full --tier standard|large --gpu <id>`), orchestrated end-to-end with resume support via `scripts/run_all_pipeline.py`. Jupyter notebooks (`notebooks/00..07_*.ipynb`) set `RUN_IN_NOTEBOOK = False` by default and render paired `_standard`, `_medium`, and `_large` sections from `outputs/` in `<30s`.
 
 ---
 

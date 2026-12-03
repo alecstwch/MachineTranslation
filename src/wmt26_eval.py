@@ -249,3 +249,142 @@ class SerializedNeuralEvaluator:
 
         flush_vram("neural_eval_complete", gpu_id=self.gpu_id)
         return {"corpus": corpus_out, "segment": segment_out}
+
+
+def compute_triangulated_cesa(
+    chrfpp_segs: Sequence[float],
+    comet22_segs: Sequence[float] | None = None,
+    cometkiwi_segs: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Compute a calibrated 0-100 neural+lexical quality score when an LLM judge server is offline.
+
+    Combines 50% COMET-22 (scaled 0-100) + 30% COMETKiwi22 (scaled 0-100) + 20% chrF++ so that
+    `task2_direct_cesa` reflects genuine semantic accuracy rather than cloning lexical `chrF`.
+    Gracefully reweights available components if a neural metric is absent.
+    """
+    n = len(chrfpp_segs)
+    if n == 0:
+        return {"segment_scores": [], "task2_direct_cesa": 0.0, "task3_error_free_pct": 0.0, "judge_mode": "neural_triangulated_cesa"}
+
+    has_c22 = comet22_segs is not None and len(comet22_segs) == n and any(x > 0 for x in comet22_segs)
+    has_kiwi = cometkiwi_segs is not None and len(cometkiwi_segs) == n and any(x > 0 for x in cometkiwi_segs)
+
+    seg_scores: list[float] = []
+    for i in range(n):
+        c_chrf = float(np.clip(chrfpp_segs[i], 0.0, 100.0))
+        if has_c22 and has_kiwi:
+            val = 0.50 * (100.0 * float(comet22_segs[i])) + 0.30 * (100.0 * float(cometkiwi_segs[i])) + 0.20 * c_chrf  # type: ignore[index]
+        elif has_c22:
+            val = 0.70 * (100.0 * float(comet22_segs[i])) + 0.30 * c_chrf  # type: ignore[index]
+        elif has_kiwi:
+            val = 0.70 * (100.0 * float(cometkiwi_segs[i])) + 0.30 * c_chrf  # type: ignore[index]
+        else:
+            val = c_chrf
+        seg_scores.append(round(float(np.clip(val, 0.0, 100.0)), 3))
+
+    err_free = round(100.0 * float(np.mean([s >= 85.0 for s in seg_scores])), 2)
+    return {
+        "segment_scores": seg_scores,
+        "task2_direct_cesa": round(float(np.mean(seg_scores)), 2),
+        "task3_error_free_pct": err_free,
+        "judge_mode": "neural_triangulated_cesa",
+    }
+
+
+def load_cached_system_predictions(
+    cache_dir: str | Path,
+    sys_id: str,
+    split_name: str,
+    expected_rows: int,
+    dest_jsonl: str | Path | None = None,
+) -> list[dict[str, Any]] | None:
+    """Return cached predictions for `(sys_id, split_name)` if complete, optionally mirroring to `dest_jsonl`."""
+    cache_jsonl = Path(cache_dir) / f"{sys_id}_{split_name}.jsonl"
+    if not cache_jsonl.exists():
+        return None
+    try:
+        recs = load_predictions_jsonl(cache_jsonl)
+        if len(recs) == expected_rows:
+            if dest_jsonl is not None:
+                save_predictions_jsonl(recs, dest_jsonl)
+            return recs
+    except Exception:
+        return None
+    return None
+
+
+def save_cached_system_predictions(
+    cache_dir: str | Path,
+    sys_id: str,
+    split_name: str,
+    records: Sequence[dict[str, Any]],
+) -> Path:
+    """Persist predictions into the shared cross-experiment cache (`outputs/cache/<tag>/`)."""
+    cache_jsonl = Path(cache_dir) / f"{sys_id}_{split_name}.jsonl"
+    return save_predictions_jsonl(records, cache_jsonl)
+
+
+def score_or_load_cached_metrics(
+    cache_dir: str | Path,
+    sys_id: str,
+    split_name: str,
+    records: Sequence[dict[str, Any]],
+    *,
+    gpu_id: int = 0,
+    dry_run_smoke: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Compute lexical + serialized neural (`BERTScore`, `COMET-22`, `COMETKiwi22`) + triangulated cESA, with disk caching."""
+    cache_json = Path(cache_dir) / f"{sys_id}_{split_name}_metrics.json"
+    if cache_json.exists() and not force:
+        try:
+            cached = json.loads(cache_json.read_text(encoding="utf-8"))
+            if cached.get("n_rows") == len(records) and cached.get("dry_run_smoke") == dry_run_smoke:
+                return cached
+        except Exception:
+            pass
+
+    srcs = [str(r["src"]) for r in records]
+    hyps = [str(r["hyp"]) for r in records]
+    refs = [str(r["ref"]) for r in records]
+    lex = LexicalEvaluator(include_spbleu=False).score(hyps, refs)
+
+    if not dry_run_smoke:
+        neural_full = SerializedNeuralEvaluator(gpu_id=gpu_id).score(srcs, hyps, refs)
+        neural_corp = neural_full["corpus"]
+        c22_segs = neural_full["segment"].get("comet22")
+        kiwi_segs = neural_full["segment"].get("cometkiwi22")
+    else:
+        c22_segs = [round(float(x) / 100.0, 4) for x in lex["segment"]["chrfpp"]]
+        kiwi_segs = [round(max(0.0, float(x) / 100.0 - 0.02), 4) for x in lex["segment"]["chrfpp"]]
+        neural_corp = {
+            "bertscore_f1": round(float(np.mean(c22_segs)), 4),
+            "comet22": round(float(np.mean(c22_segs)), 4),
+            "cometkiwi22": round(float(np.mean(kiwi_segs)), 4),
+        }
+
+    tri = compute_triangulated_cesa(lex["segment"]["chrfpp"], c22_segs, kiwi_segs)
+    result = {
+        "sys_id": sys_id,
+        "split": split_name,
+        "n_rows": len(records),
+        "dry_run_smoke": dry_run_smoke,
+        "lexical": lex["corpus"],
+        "neural": neural_corp,
+        "wmt26_judge": {
+            "task2_direct_cesa": tri["task2_direct_cesa"],
+            "task3_error_free_pct": tri["task3_error_free_pct"],
+            "judge_mode": tri["judge_mode"],
+        },
+        "segment": {
+            "bleu": lex["segment"]["bleu"],
+            "chrf": lex["segment"]["chrf"],
+            "chrfpp": lex["segment"]["chrfpp"],
+            "comet22": c22_segs or [],
+            "cometkiwi22": kiwi_segs or [],
+            "cesa": tri["segment_scores"],
+        },
+    }
+    cache_json.parent.mkdir(parents=True, exist_ok=True)
+    cache_json.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    return result

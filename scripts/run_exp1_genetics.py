@@ -23,10 +23,26 @@ if str(ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 
-from src.hardware import ensure_project_dirs, get_hardware_profile, gpu_lock, save_dual_eval_json, set_all_seeds
+from src.hardware import (
+    ensure_project_dirs,
+    get_cache_dir,
+    get_checkpoint_dir,
+    get_hardware_profile,
+    get_run_tag,
+    gpu_lock,
+    resolve_data_file,
+    save_dual_eval_json,
+    set_all_seeds,
+)
 from src.model_registry import get_model_spec
 from src.training_recipes import generate_translations, train_recipe_L1_restricted
-from src.wmt26_eval import LexicalEvaluator, SerializedNeuralEvaluator, load_predictions_jsonl, save_predictions_jsonl
+from src.wmt26_eval import (
+    load_cached_system_predictions,
+    load_predictions_jsonl,
+    save_cached_system_predictions,
+    save_predictions_jsonl,
+    score_or_load_cached_metrics,
+)
 from src.wmt26_meta import (
     paired_bootstrap_resampling,
     source_length_quartile_scores,
@@ -63,7 +79,7 @@ def _dry_run_predictions(test_df: pd.DataFrame, quality_level: float, out_jsonl:
 def main() -> None:
     """Run Experiment 1 (Genetics): compare M1 (NLLB-200), M2 (Qwen2.5), and M3 (Gemma 4) on fixed D2 and L1."""
     parser = argparse.ArgumentParser(description="Exp 1 (Genetics): M1 vs M2 vs M3 on fixed D2, L1")
-    parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
+    parser.add_argument("--mode", choices=["smoke", "medium", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")
     parser.add_argument("--gpu", type=int, default=1)
     parser.add_argument("--judge-backend", choices=["ollama", "api", "none"], default="none")
@@ -75,8 +91,10 @@ def main() -> None:
     set_all_seeds(42)
     ensure_project_dirs(ROOT)
     profile = get_hardware_profile(gpu_id=args.gpu)
-    train_df = pd.read_parquet(ROOT / "data/D2.parquet")
-    flores_df = pd.read_parquet(ROOT / "data/flores200_devtest.parquet")
+    run_tag = get_run_tag(args.mode, profile, tier=args.tier)
+    cache_dir = get_cache_dir(ROOT, args.mode, tier=args.tier)
+    train_df = pd.read_parquet(resolve_data_file(ROOT, "D2.parquet", args.mode, tier=args.tier))
+    flores_df = pd.read_parquet(resolve_data_file(ROOT, "flores200_devtest.parquet", args.mode, tier=args.tier))
     import re
     train_vocab = Counter(w.lower() for t in train_df["tgt"].astype(str) for w in re.findall(r"\w+", t))
 
@@ -90,18 +108,26 @@ def main() -> None:
         for slot in ("M1", "M2", "M3"):
             spec = get_model_spec(slot, tier=args.tier)
             sys_id = f"{slot}_L1_D2"
-            ckpt_dir = ROOT / f"outputs/checkpoints/{args.tier}/{sys_id}"
-            ood_jsonl = ROOT / f"outputs/predictions/exp1_genetics/{sys_id}_flores_ood_{args.tier}.jsonl"
+            ckpt_dir = get_checkpoint_dir(ROOT, args.mode, args.tier, sys_id)
+            ood_jsonl = ROOT / f"outputs/predictions/exp1_genetics/{sys_id}_flores_ood_{run_tag}.jsonl"
 
             if args.dry_run_smoke:
                 train_meta = {"reused": False, "dry_run": True}
                 ood_recs = _dry_run_predictions(flores_df, dry_qualities[slot], ood_jsonl)
-            elif args.resume and not args.force and ood_jsonl.exists():
-                existing_recs = load_predictions_jsonl(ood_jsonl)
-                if len(existing_recs) == len(flores_df):
-                    logger.info("Reusing existing predictions at %s (%d rows)", ood_jsonl, len(existing_recs))
+            else:
+                cached_ood = (
+                    load_cached_system_predictions(cache_dir, sys_id, "flores_ood", len(flores_df), dest_jsonl=ood_jsonl)
+                    if (args.resume and not args.force)
+                    else None
+                )
+                if cached_ood is not None:
+                    logger.info("Reusing cached predictions for %s (%d rows)", sys_id, len(cached_ood))
                     train_meta = {"reused_predictions": True}
-                    ood_recs = existing_recs
+                    ood_recs = cached_ood
+                elif args.resume and not args.force and ood_jsonl.exists() and len(load_predictions_jsonl(ood_jsonl)) == len(flores_df):
+                    ood_recs = load_predictions_jsonl(ood_jsonl)
+                    save_cached_system_predictions(cache_dir, sys_id, "flores_ood", ood_recs)
+                    train_meta = {"reused_predictions": True}
                 else:
                     train_meta = train_recipe_L1_restricted(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
                     ood_recs = generate_translations(
@@ -112,31 +138,24 @@ def main() -> None:
                         adapter_dir=ckpt_dir,
                         max_new_tokens=64 if args.mode == "smoke" else 128,
                     )
-            else:
-                train_meta = train_recipe_L1_restricted(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
-                ood_recs = generate_translations(
-                    spec,
-                    profile,
-                    flores_df,
-                    ood_jsonl,
-                    adapter_dir=ckpt_dir,
-                    max_new_tokens=64 if args.mode == "smoke" else 128,
-                )
+                    save_cached_system_predictions(cache_dir, sys_id, "flores_ood", ood_recs)
             staged.append((slot, spec, sys_id, ood_recs, train_meta))
 
-        # Pass 2: Score all predictions sequentially
+        # Pass 2: Score all predictions sequentially (using shared neural-eval cache)
         for slot, spec, sys_id, ood_recs, train_meta in staged:
-
             srcs = [r["src"] for r in ood_recs]
             hyps = [r["hyp"] for r in ood_recs]
             refs = [r["ref"] for r in ood_recs]
-            lex = LexicalEvaluator(include_spbleu=False).score(hyps, refs)
-            seg_scores = lex["segment"]["chrf"]
-
-            if not args.dry_run_smoke:
-                neural = SerializedNeuralEvaluator(gpu_id=args.gpu).score(srcs, hyps, refs)["corpus"]
-            else:
-                neural = {"comet22": round(float(np.mean(seg_scores)) / 100.0, 4)}
+            scored = score_or_load_cached_metrics(
+                cache_dir,
+                sys_id,
+                "flores_ood",
+                ood_recs,
+                gpu_id=args.gpu,
+                dry_run_smoke=args.dry_run_smoke,
+                force=args.force,
+            )
+            seg_scores = scored["segment"]["cesa"]
 
             ood_seg_scores[sys_id] = seg_scores
             systems_out[sys_id] = {
@@ -148,9 +167,9 @@ def main() -> None:
                 "harness": "H0",
                 "train_meta": train_meta,
                 "ood_flores": {
-                    "lexical": lex["corpus"],
-                    "neural": neural,
-                    "wmt26_judge": {"task2_direct_cesa": round(float(np.mean(seg_scores)), 2)},
+                    "lexical": scored["lexical"],
+                    "neural": scored["neural"],
+                    "wmt26_judge": scored["wmt26_judge"],
                 },
                 "compare_mt_freq_f1": word_frequency_bucket_f1(refs, hyps, train_vocab),
                 "wmt26_fig3_length_quartiles": source_length_quartile_scores(srcs, seg_scores),
@@ -170,7 +189,9 @@ def main() -> None:
         },
         "wmt_clusters": wmt_greedy_clustering(ood_seg_scores, n_perms=2000),
     }
-    tagged, _ = save_dual_eval_json(payload, "exp1_genetics_results", args.mode, profile, ROOT / "outputs/evaluations")
+    tagged, _ = save_dual_eval_json(
+        payload, "exp1_genetics_results", args.mode, profile, ROOT / "outputs/evaluations", tier=args.tier
+    )
     logger.info("Saved %s", tagged)
 
 

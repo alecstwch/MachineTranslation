@@ -22,10 +22,26 @@ if str(ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 
-from src.hardware import ensure_project_dirs, get_hardware_profile, gpu_lock, save_dual_eval_json, set_all_seeds
+from src.hardware import (
+    ensure_project_dirs,
+    get_cache_dir,
+    get_checkpoint_dir,
+    get_hardware_profile,
+    get_run_tag,
+    gpu_lock,
+    resolve_data_file,
+    save_dual_eval_json,
+    set_all_seeds,
+)
 from src.model_registry import get_model_spec
 from src.training_recipes import generate_translations, train_recipe_L1_restricted
-from src.wmt26_eval import LexicalEvaluator, SerializedNeuralEvaluator, load_predictions_jsonl, save_predictions_jsonl
+from src.wmt26_eval import (
+    load_cached_system_predictions,
+    load_predictions_jsonl,
+    save_cached_system_predictions,
+    save_predictions_jsonl,
+    score_or_load_cached_metrics,
+)
 from src.wmt26_judge import GEMBAESAJudge
 from src.wmt26_meta import compute_table6_span_stats, paired_bootstrap_resampling, wmt_greedy_clustering
 
@@ -110,7 +126,7 @@ def _evaluate_predictions(
 def main() -> None:
     """Run Experiment 3 (Environment): compare D1 (raw), D2 (cleaned), and D3 (LaBSE+TTR gold) on fixed M2 and L1."""
     parser = argparse.ArgumentParser(description="Exp 3 (Environment): D1 vs D2 vs D3 on fixed M2, L1")
-    parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
+    parser.add_argument("--mode", choices=["smoke", "medium", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--judge-backend", choices=["ollama", "api", "none"], default="none")
@@ -123,10 +139,12 @@ def main() -> None:
     set_all_seeds(42)
     ensure_project_dirs(ROOT)
     profile = get_hardware_profile(gpu_id=args.gpu)
+    run_tag = get_run_tag(args.mode, profile, tier=args.tier)
+    cache_dir = get_cache_dir(ROOT, args.mode, tier=args.tier)
     spec = get_model_spec("M2", tier=args.tier)
 
-    indomain_df = pd.read_parquet(ROOT / "data/opus_indomain_test.parquet")
-    flores_df = pd.read_parquet(ROOT / "data/flores200_devtest.parquet")
+    indomain_df = pd.read_parquet(resolve_data_file(ROOT, "opus_indomain_test.parquet", args.mode, tier=args.tier))
+    flores_df = pd.read_parquet(resolve_data_file(ROOT, "flores200_devtest.parquet", args.mode, tier=args.tier))
 
     systems_out: dict[str, Any] = {}
     ood_seg_scores: dict[str, list[float]] = {}
@@ -135,48 +153,54 @@ def main() -> None:
     with gpu_lock(gpu_id=args.gpu, lock_dir=ROOT / "outputs"):
         for d_name in ("D1", "D2", "D3"):
             sys_id = f"M2_L1_{d_name}"
-            train_df = pd.read_parquet(ROOT / f"data/{d_name}.parquet")
-            ckpt_dir = ROOT / f"outputs/checkpoints/{args.tier}/{sys_id}"
+            train_df = pd.read_parquet(resolve_data_file(ROOT, f"{d_name}.parquet", args.mode, tier=args.tier))
+            ckpt_dir = get_checkpoint_dir(ROOT, args.mode, args.tier, sys_id)
             pred_dir = ROOT / "outputs/predictions/exp3_data"
-            in_jsonl = pred_dir / f"{sys_id}_indomain_{args.tier}.jsonl"
-            ood_jsonl = pred_dir / f"{sys_id}_flores_ood_{args.tier}.jsonl"
+            in_jsonl = pred_dir / f"{sys_id}_indomain_{run_tag}.jsonl"
+            ood_jsonl = pred_dir / f"{sys_id}_flores_ood_{run_tag}.jsonl"
 
             if args.dry_run_smoke:
                 train_meta = {"reused": False, "dry_run": True, "n_train": len(train_df)}
                 in_recs = _dry_run_predictions(indomain_df, dry_qualities[d_name], in_jsonl)
                 ood_recs = _dry_run_predictions(flores_df, dry_qualities[d_name], ood_jsonl)
-            elif args.resume and not args.force and in_jsonl.exists() and ood_jsonl.exists():
-                in_recs = load_predictions_jsonl(in_jsonl)
-                ood_recs = load_predictions_jsonl(ood_jsonl)
-                if len(in_recs) == len(indomain_df) and len(ood_recs) == len(flores_df):
-                    logger.info("Reusing existing predictions for %s", sys_id)
+            else:
+                in_recs = (
+                    load_cached_system_predictions(cache_dir, sys_id, "indomain", len(indomain_df), dest_jsonl=in_jsonl)
+                    if (args.resume and not args.force)
+                    else None
+                )
+                ood_recs = (
+                    load_cached_system_predictions(cache_dir, sys_id, "flores_ood", len(flores_df), dest_jsonl=ood_jsonl)
+                    if (args.resume and not args.force)
+                    else None
+                )
+                if in_recs is not None and ood_recs is not None:
+                    logger.info("Reusing cached predictions for %s", sys_id)
                     train_meta = {"reused_predictions": True, "n_train": len(train_df)}
                 else:
                     train_meta = train_recipe_L1_restricted(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
-                    in_recs = generate_translations(spec, profile, indomain_df, in_jsonl, adapter_dir=ckpt_dir)
-                    ood_recs = generate_translations(spec, profile, flores_df, ood_jsonl, adapter_dir=ckpt_dir)
-            else:
-                train_meta = train_recipe_L1_restricted(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
-                in_recs = generate_translations(spec, profile, indomain_df, in_jsonl, adapter_dir=ckpt_dir)
-                ood_recs = generate_translations(spec, profile, flores_df, ood_jsonl, adapter_dir=ckpt_dir)
+                    if in_recs is None:
+                        in_recs = generate_translations(
+                            spec, profile, indomain_df, in_jsonl, adapter_dir=ckpt_dir,
+                            max_new_tokens=64 if args.mode == "smoke" else 128,
+                        )
+                        save_cached_system_predictions(cache_dir, sys_id, "indomain", in_recs)
+                    if ood_recs is None:
+                        ood_recs = generate_translations(
+                            spec, profile, flores_df, ood_jsonl, adapter_dir=ckpt_dir,
+                            max_new_tokens=64 if args.mode == "smoke" else 128,
+                        )
+                        save_cached_system_predictions(cache_dir, sys_id, "flores_ood", ood_recs)
 
-            in_eval = _evaluate_predictions(
-                in_recs,
-                profile_gpu=args.gpu,
-                judge_backend="none",
-                judge_model=profile.default_judge_model,
-                judge_limit=args.judge_limit,
-                run_neural=not args.dry_run_smoke,
+            in_eval = score_or_load_cached_metrics(
+                cache_dir, sys_id, "indomain", in_recs,
+                gpu_id=args.gpu, dry_run_smoke=args.dry_run_smoke, force=args.force,
             )
-            ood_eval = _evaluate_predictions(
-                ood_recs,
-                profile_gpu=args.gpu,
-                judge_backend=args.judge_backend,
-                judge_model=profile.default_judge_model,
-                judge_limit=args.judge_limit,
-                run_neural=not args.dry_run_smoke,
+            ood_eval = score_or_load_cached_metrics(
+                cache_dir, sys_id, "flores_ood", ood_recs,
+                gpu_id=args.gpu, dry_run_smoke=args.dry_run_smoke, force=args.force,
             )
-            ood_seg_scores[sys_id] = ood_eval["segment_cesa"]
+            ood_seg_scores[sys_id] = ood_eval["segment"]["cesa"]
             systems_out[sys_id] = {
                 "model": "M2",
                 "recipe": "L1",
@@ -184,8 +208,16 @@ def main() -> None:
                 "harness": "H0",
                 "n_train": int(len(train_df)),
                 "train_meta": train_meta,
-                "indomain": {k: v for k, v in in_eval.items() if not k.startswith("segment_")},
-                "ood_flores": {k: v for k, v in ood_eval.items() if not k.startswith("segment_")},
+                "indomain": {
+                    "lexical": in_eval["lexical"],
+                    "neural": in_eval["neural"],
+                    "wmt26_judge": in_eval["wmt26_judge"],
+                },
+                "ood_flores": {
+                    "lexical": ood_eval["lexical"],
+                    "neural": ood_eval["neural"],
+                    "wmt26_judge": ood_eval["wmt26_judge"],
+                },
             }
 
     bootstrap = {

@@ -254,12 +254,50 @@ def get_run_tag(
     profile: HardwareProfile | None = None,
     tier: str | None = None,
 ) -> str:
-    """Return tier-matched artifact suffix: `standard` or `large`."""
-    if tier in ("standard", "large"):
-        return tier
-    if mode == "full" and profile is not None and "V100" in profile.name.upper():
+    """Return canonical artifact suffix: `standard` (smoke), `medium`, or `large` (full/V100)."""
+    mode_norm = str(mode).lower().strip()
+    if mode_norm == "medium":
+        return "medium"
+    if tier == "large" or mode_norm == "full":
+        return "large"
+    if tier == "standard":
+        return "standard"
+    if profile is not None and "V100" in profile.name.upper():
         return "large"
     return "standard"
+
+
+def get_data_dir(root: str | Path, mode: str, tier: str | None = None) -> Path:
+    """Return mode-isolated parquet data directory (`data/<tag>/`), falling back to `data/` if needed."""
+    base = Path(root)
+    tag = get_run_tag(mode, tier=tier)
+    tagged_dir = base / "data" / tag
+    tagged_dir.mkdir(parents=True, exist_ok=True)
+    return tagged_dir
+
+
+def resolve_data_file(root: str | Path, filename: str, mode: str, tier: str | None = None) -> Path:
+    """Locate a parquet split inside `data/<tag>/<filename>`, with fallback to legacy `data/<filename>`."""
+    base = Path(root)
+    tag = get_run_tag(mode, tier=tier)
+    tagged = base / "data" / tag / filename
+    if tagged.exists():
+        return tagged
+    return base / "data" / filename
+
+
+def get_checkpoint_dir(root: str | Path, mode: str, tier: str, sys_id: str) -> Path:
+    """Return mode-and-tier isolated LoRA checkpoint directory (`outputs/checkpoints/<tag>/<sys_id>`)."""
+    tag = get_run_tag(mode, tier=tier)
+    return Path(root) / "outputs" / "checkpoints" / tag / sys_id
+
+
+def get_cache_dir(root: str | Path, mode: str, tier: str = "standard") -> Path:
+    """Return shared cross-experiment prediction & neural-evaluation cache directory (`outputs/cache/<tag>`)."""
+    tag = get_run_tag(mode, tier=tier)
+    cache_dir = Path(root) / "outputs" / "cache" / tag
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
 
 
 def tag_jsonl_path(path: str | Path, tier: str = "standard") -> Path:

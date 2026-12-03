@@ -23,7 +23,15 @@ from src.data_pipeline import (
     load_flores200_bg_ro,
     save_datasets_parquet,
 )
-from src.hardware import ensure_project_dirs, get_hardware_profile, gpu_lock, save_dual_eval_json, set_all_seeds
+from src.hardware import (
+    ensure_project_dirs,
+    get_data_dir,
+    get_hardware_profile,
+    get_run_tag,
+    gpu_lock,
+    save_dual_eval_json,
+    set_all_seeds,
+)
 from src.wmt26_eval import LexicalEvaluator
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -87,7 +95,7 @@ def _fallback_bg_ro_smoke_pools() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
 def main() -> None:
     """Run Phase 0: build deduplicated D1/D2/D3 datasets, test splits, 5 WMT26 challenge sets, and lexical sanity checks."""
     parser = argparse.ArgumentParser(description="Phase 0 Data Curation & WMT26 Evaluator Sanity Check")
-    parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
+    parser.add_argument("--mode", choices=["smoke", "medium", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--offline-fallback", action="store_true", help="Use deterministic BG->RO fallback without HF downloads")
@@ -106,15 +114,25 @@ def main() -> None:
             scorer_fn = lambda s, t: np.linspace(0.76, 0.96, num=len(s), dtype=np.float32)
         else:
             try:
-                max_opus = 1500 if args.mode == "smoke" else 80_000
-                max_clean = 600 if args.mode == "smoke" else 30_000
-                opus_df, clean_df = load_bg_ro_pools_hf(max_opus_raw=max_opus, max_clean_extra=max_clean)
-                flores_df = load_flores200_bg_ro(mode=args.mode)
+                max_opus = 2500 if args.mode == "smoke" else (18_000 if args.mode == "medium" else 80_000)
+                max_clean = 1000 if args.mode == "smoke" else (8_000 if args.mode == "medium" else 30_000)
+                opus_df, clean_df = load_bg_ro_pools_hf(
+                    max_opus_raw=max_opus,
+                    max_clean_extra=max_clean,
+                    cache_root=ROOT / "data/raw_cache",
+                )
+                flores_df = load_flores200_bg_ro(mode=args.mode, cache_root=ROOT / "data/raw_cache")
                 if len(opus_df) < 100 or len(flores_df) < 10:
-                    raise RuntimeError("Insufficient rows downloaded from HuggingFace.")
+                    raise RuntimeError(f"Insufficient rows downloaded (opus={len(opus_df)}, flores={len(flores_df)}).")
+                data_source = "real_corpora"
                 scorer_fn = None
             except Exception as exc:
-                logger.warning("HF download failed (%s); falling back to deterministic BG->RO smoke pools.", exc)
+                if args.mode in ("medium", "full"):
+                    raise RuntimeError(
+                        f"Real BG->RO corpus download failed in --mode {args.mode}: {exc}. "
+                        f"Pass --offline-fallback explicitly only for offline synthetic testing."
+                    ) from exc
+                logger.warning("Real corpus download failed (%s); falling back to deterministic BG->RO smoke pools.", exc)
                 opus_df, clean_df, flores_df = _fallback_bg_ro_smoke_pools()
                 data_source = "offline_fallback"
                 scorer_fn = lambda s, t: np.linspace(0.76, 0.96, num=len(s), dtype=np.float32)
@@ -124,11 +142,18 @@ def main() -> None:
             clean_df,
             test_dfs={"flores200_devtest": flores_df},
             mode=args.mode,
-            use_langid=(data_source == "huggingface"),
+            use_langid=(data_source == "real_corpora"),
             scorer_fn=scorer_fn,
         )
-        saved_paths = save_datasets_parquet(datasets_dict, indomain_test, flores_df, output_dir=ROOT / "data")
-        challenge_paths = build_all_challenge_sets(flores_df, output_dir=ROOT / "data/challenge_sets", mode=args.mode)
+        run_tag = get_run_tag(args.mode, profile, tier=args.tier)
+        data_out_dir = get_data_dir(ROOT, args.mode, tier=args.tier)
+        saved_paths = save_datasets_parquet(datasets_dict, indomain_test, flores_df, output_dir=data_out_dir)
+        # Also mirror into legacy ROOT/data/ for backward compatibility with notebooks/scripts
+        save_datasets_parquet(datasets_dict, indomain_test, flores_df, output_dir=ROOT / "data")
+        challenge_paths = build_all_challenge_sets(
+            flores_df, output_dir=ROOT / f"data/challenge_sets/{run_tag}", mode=args.mode
+        )
+        build_all_challenge_sets(flores_df, output_dir=ROOT / "data/challenge_sets", mode=args.mode)
         eda = compute_dataset_eda(datasets_dict)
 
         eda_payload = {

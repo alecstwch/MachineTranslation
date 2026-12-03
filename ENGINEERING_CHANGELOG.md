@@ -89,6 +89,19 @@
 - **Why it happened:** In the 200-row smoke training set (`D2`), every word appeared either `0` times (`OOV`) or `5+` times (`5-19`, `20-99`, `100+`), leaving zero tokens in the `1-4` bucket—and `word_frequency_bucket_f1()` defaulted empty buckets (`denom == 0`) to `0.0`.
 - **How we fixed it:** Updated `word_frequency_bucket_f1()` in `src/wmt26_meta.py` to return `None` (rendered as `NaN` in DataFrames) when a bucket has zero tokens, distinguishing "no data in bucket" from "0% F1".
 
+### 15. Hugging Face Gated Access Unlocked for `COMETKiwi22` — `2026-12-03 05:10`
+- **What happened:** `Unbabel/wmt22-cometkiwi-da` previously returned `403 Forbidden` because it is a gated model on Hugging Face.
+- **Why it happened:** Reference-free QE models from Unbabel require accepting their license terms and authenticating locally.
+- **How we fixed it:** Authenticated locally via `huggingface_hub.login()` (token stored strictly outside git in user cache) and verified `Unbabel/wmt22-cometkiwi-da` downloads cleanly alongside `COMET-22` and `BERTScore`.
+
+### 16. `--mode medium` (`6,000/3,000/1,500`, `250` Test, `2` Epochs), Real Corpora, RFCs 1–9 & Master Orchestrator — `2026-12-03 11:05`
+- **What happened:** A full audit of our codebase and smoke outputs revealed that `datasets 4.x` script deprecation had silently triggered the synthetic template fallback in Phase 0, causal SFT was computing loss on English prompt tokens, `L3` Phase B ORPO was prepared but not executed, `H1` Pass-2 lacked a preamble/sanity gate (causing `M3_L3_D3_H1` to collapse to `0.0 BLEU`), and unbatched `batch_size=1` decoding + uncached cross-experiment duplicates slowed laptop runs.
+- **How we fixed it:**
+  1. **Real Corpora (RFC-1):** Wired official Meta `flores200_dataset.tar.gz` (`bul_Cyrl.devtest` / `ron_Latn.devtest`), official OPUS Moses `OpenSubtitles` & `QED` (`bg-ro`), and native HF Parquet `Helsinki-NLP/europarl` (`bg-ro`).
+  2. **Three-Scale Isolation & Caching (RFC-2):** Added `--mode medium` (`_medium`: `6,000 / 3,000 / 1,500` train, `250` test, `2` epochs), isolated `data/<tag>/` and `outputs/checkpoints/<tag>/`, and added `outputs/cache/<tag>/` so duplicate systems across Experiments 1–6 reuse predictions and neural scores automatically (~38% speedup).
+  3. **Training, ORPO, `H1` Gate & Batched Decoding (RFC-3/4/5/6):** Masked prompt tokens (`-100`) in causal SFT and pad tokens (`-100`) in Seq2Seq SFT; implemented reference-free Phase B ORPO (`lr=5e-5, beta=0.1`) in `L3`; added the `H1` Conservative Refinement Gate for `M2`/`M3` and 4-beam hygiene reranking for `M1`; and switched `generate_translations()` to left-padded mini-batch decoding with automatic OOM backoff.
+  4. **Triangulated Neural `cESA`, Multi-Metric Shapley & Master Orchestrator (RFC-7/8):** Added `compute_triangulated_cesa()` (`50% COMET-22 + 30% COMETKiwi22 + 20% chrF++`), 2-way interactions + multi-metric Shapley $R^2$ in `src/stats_attribution.py`, `_medium` cells in all 8 notebooks (`00`–`07`), and `scripts/run_all_pipeline.py` (17-step resumable orchestrator with `--resume`, `--from-step`, `--only-step`, and `--list-steps`).
+
 ---
 
 ## Plain-English Glossary of Technical Terms

@@ -18,7 +18,17 @@ import pandas as pd
 import statsmodels.api as sm
 from statsmodels.formula.api import ols
 
-from src.hardware import ensure_project_dirs, get_hardware_profile, gpu_lock, save_dual_eval_json, set_all_seeds
+from src.hardware import (
+    ensure_project_dirs,
+    get_cache_dir,
+    get_checkpoint_dir,
+    get_hardware_profile,
+    get_run_tag,
+    gpu_lock,
+    resolve_data_file,
+    save_dual_eval_json,
+    set_all_seeds,
+)
 from src.model_registry import get_model_spec
 from src.training_recipes import (
     generate_translations,
@@ -26,7 +36,12 @@ from src.training_recipes import (
     train_recipe_L2_curriculum_qlora,
     train_recipe_L3_intermediate_state_and_alignment,
 )
-from src.wmt26_eval import LexicalEvaluator, SerializedNeuralEvaluator, save_predictions_jsonl
+from src.wmt26_eval import (
+    load_cached_system_predictions,
+    save_cached_system_predictions,
+    save_predictions_jsonl,
+    score_or_load_cached_metrics,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -35,18 +50,21 @@ logger = logging.getLogger(__name__)
 def main() -> None:
     """Run Experiment 4 (Genetics x Learning): 3x4 plasticity grid (M1/M2/M3 x L1/L2/L3/L3+H1) on gold D3."""
     parser = argparse.ArgumentParser(description="Exp 4 (Combo 1+2): Model x Recipe + Harness on D3")
-    parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
+    parser.add_argument("--mode", choices=["smoke", "medium", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")
     parser.add_argument("--gpu", type=int, default=2)
     parser.add_argument("--dry-run-smoke", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Reuse cached predictions/metrics if complete")
     args = parser.parse_args()
 
     set_all_seeds(42)
     ensure_project_dirs(ROOT)
     profile = get_hardware_profile(gpu_id=args.gpu)
-    train_df = pd.read_parquet(ROOT / "data/D3.parquet")
-    flores_df = pd.read_parquet(ROOT / "data/flores200_devtest.parquet")
+    run_tag = get_run_tag(args.mode, profile, tier=args.tier)
+    cache_dir = get_cache_dir(ROOT, args.mode, tier=args.tier)
+    train_df = pd.read_parquet(resolve_data_file(ROOT, "D3.parquet", args.mode, tier=args.tier))
+    flores_df = pd.read_parquet(resolve_data_file(ROOT, "flores200_devtest.parquet", args.mode, tier=args.tier))
 
     # M1 plateaus early; M2 & M3 show steep super-linear gains from L3 + Harness
     dry_grid = {
@@ -62,8 +80,8 @@ def main() -> None:
             spec = get_model_spec(slot, tier=args.tier)
             for recipe, harness in (("L1", "H0"), ("L2", "H0"), ("L3", "H0"), ("L3", "H1")):
                 sys_id = f"{slot}_{recipe}_D3" + ("_H1" if harness == "H1" else "")
-                ckpt_dir = ROOT / f"outputs/checkpoints/{args.tier}/{slot}_{recipe}_D3"
-                ood_jsonl = ROOT / f"outputs/predictions/exp4_m_x_l/{sys_id}_flores_ood_{args.tier}.jsonl"
+                ckpt_dir = get_checkpoint_dir(ROOT, args.mode, args.tier, f"{slot}_{recipe}_D3")
+                ood_jsonl = ROOT / f"outputs/predictions/exp4_m_x_l/{sys_id}_flores_ood_{run_tag}.jsonl"
 
                 if args.dry_run_smoke:
                     q = dry_grid[(slot, recipe, harness)]
@@ -82,31 +100,39 @@ def main() -> None:
                     save_predictions_jsonl(recs, ood_jsonl)
                     train_meta = {"dry_run": True}
                 else:
-                    if recipe == "L1":
-                        train_meta = train_recipe_L1_restricted(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
-                    elif recipe == "L2":
-                        train_meta = train_recipe_L2_curriculum_qlora(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
-                    else:
-                        train_meta = train_recipe_L3_intermediate_state_and_alignment(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
-                    recs = generate_translations(
-                        spec,
-                        profile,
-                        flores_df,
-                        ood_jsonl,
-                        adapter_dir=ckpt_dir,
-                        use_intermediate_bridge=(recipe == "L3"),
-                        use_harness=(harness == "H1"),
+                    cached = (
+                        load_cached_system_predictions(cache_dir, sys_id, "flores_ood", len(flores_df), dest_jsonl=ood_jsonl)
+                        if not args.force
+                        else None
                     )
+                    if cached is not None:
+                        logger.info("Reusing cached predictions for %s", sys_id)
+                        recs = cached
+                        train_meta = {"reused_predictions": True}
+                    else:
+                        if recipe == "L1":
+                            train_meta = train_recipe_L1_restricted(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
+                        elif recipe == "L2":
+                            train_meta = train_recipe_L2_curriculum_qlora(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
+                        else:
+                            train_meta = train_recipe_L3_intermediate_state_and_alignment(spec, profile, train_df, ckpt_dir, mode=args.mode, force=args.force)
+                        recs = generate_translations(
+                            spec,
+                            profile,
+                            flores_df,
+                            ood_jsonl,
+                            adapter_dir=ckpt_dir,
+                            use_intermediate_bridge=(recipe == "L3"),
+                            use_harness=(harness == "H1"),
+                            max_new_tokens=64 if args.mode == "smoke" else 128,
+                        )
+                        save_cached_system_predictions(cache_dir, sys_id, "flores_ood", recs)
 
-                lex = LexicalEvaluator(include_spbleu=False).score([r["hyp"] for r in recs], [r["ref"] for r in recs])
-                seg_cesa = lex["segment"]["chrf"]
-                neural = (
-                    SerializedNeuralEvaluator(gpu_id=args.gpu).score(
-                        [r["src"] for r in recs], [r["hyp"] for r in recs], [r["ref"] for r in recs]
-                    )["corpus"]
-                    if not args.dry_run_smoke
-                    else {"comet22": round(float(np.mean(seg_cesa)) / 100.0, 4)}
+                scored = score_or_load_cached_metrics(
+                    cache_dir, sys_id, "flores_ood", recs,
+                    gpu_id=args.gpu, dry_run_smoke=args.dry_run_smoke, force=args.force,
                 )
+                seg_cesa = scored["segment"]["cesa"]
                 stage_label = f"{recipe}+{harness}"
                 for sc in seg_cesa:
                     seg_rows.append({"Model": slot, "Stage": stage_label, "cesa": float(sc)})
@@ -118,12 +144,9 @@ def main() -> None:
                     "harness": harness,
                     "train_meta": train_meta,
                     "ood_flores": {
-                        "lexical": lex["corpus"],
-                        "neural": neural,
-                        "wmt26_judge": {
-                            "task2_direct_cesa": round(float(np.mean(seg_cesa)), 2),
-                            "task3_error_free_pct": round(100.0 * float(np.mean([c >= 85.0 for c in seg_cesa])), 2),
-                        },
+                        "lexical": scored["lexical"],
+                        "neural": scored["neural"],
+                        "wmt26_judge": scored["wmt26_judge"],
                     },
                 }
 

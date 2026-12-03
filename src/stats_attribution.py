@@ -17,7 +17,7 @@ from src.wmt26_eval import LexicalEvaluator, load_predictions_jsonl
 
 
 def aggregate_all_experiments(eval_dir: str | Path = "outputs/evaluations", tier: str = "standard") -> pd.DataFrame:
-    """Aggregate and deduplicate all evaluated systems across Phases 1–2 into one master table."""
+    """Aggregate and deduplicate all evaluated systems across Phases 1–2 for a given run tag (`standard|medium|large`)."""
     root = Path(eval_dir)
     rows: dict[str, dict[str, Any]] = {}
     stems = [
@@ -30,8 +30,6 @@ def aggregate_all_experiments(eval_dir: str | Path = "outputs/evaluations", tier
     ]
     for stem in stems:
         p = root / f"{stem}_{tier}.json"
-        if not p.exists():
-            p = root / f"{stem}.json"
         if not p.exists():
             continue
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -49,7 +47,9 @@ def aggregate_all_experiments(eval_dir: str | Path = "outputs/evaluations", tier
                 "BLEU": float(lex.get("bleu", 0.0)),
                 "chrF": float(lex.get("chrf", 0.0)),
                 "chrFpp": float(lex.get("chrfpp", 0.0)),
+                "BERTScore": float(neu.get("bertscore_f1", 0.0) or 0.0),
                 "COMET22": float(neu.get("comet22", 0.0) or 0.0),
+                "COMETKiwi22": float(neu.get("cometkiwi22", 0.0) or 0.0),
                 "cESA": float(jdg.get("task2_direct_cesa", 0.0)),
                 "ErrorFree_Pct": float(jdg.get("task3_error_free_pct", 0.0)),
             }
@@ -60,15 +60,41 @@ def aggregate_all_experiments(eval_dir: str | Path = "outputs/evaluations", tier
     return df
 
 
-def fit_multiway_anova(df: pd.DataFrame, target_col: str = "cESA") -> dict[str, Any]:
-    """Fit multi-way OLS ANOVA with partial eta-squared (`eta_p^2`)."""
+def fit_multiway_anova(
+    df: pd.DataFrame,
+    target_col: str = "cESA",
+    include_interactions: bool = True,
+) -> dict[str, Any]:
+    """Fit multi-way OLS ANOVA with partial eta-squared (`eta_p^2`) and estimable 2-way interactions."""
     factors = [f for f in ("Model", "Recipe", "Data", "Harness") if f in df.columns and df[f].nunique() > 1]
     if not factors:
         return {"terms": {}, "r_squared": 0.0, "dropped_terms": ["all"]}
 
-    formula = f"{target_col} ~ " + " + ".join(f"C({f})" for f in factors)
+    main_terms = [f"C({f})" for f in factors]
+    dropped: list[str] = []
+    interaction_terms: list[str] = []
+    if include_interactions and len(df) >= 16:
+        for a, b in (("Model", "Recipe"), ("Recipe", "Data"), ("Model", "Data")):
+            if a in factors and b in factors:
+                cand_formula = f"{target_col} ~ " + " + ".join(main_terms + interaction_terms + [f"C({a}):C({b})"])
+                try:
+                    test_m = ols(cand_formula, data=df).fit()
+                    if test_m.df_resid >= 2 and np.isfinite(test_m.rsquared):
+                        interaction_terms.append(f"C({a}):C({b})")
+                    else:
+                        dropped.append(f"C({a}):C({b})")
+                except Exception:
+                    dropped.append(f"C({a}):C({b})")
+
+    formula = f"{target_col} ~ " + " + ".join(main_terms + interaction_terms)
     model = ols(formula, data=df).fit()
-    table = sm.stats.anova_lm(model, typ=2)
+    try:
+        table = sm.stats.anova_lm(model, typ=2)
+    except Exception:
+        formula = f"{target_col} ~ " + " + ".join(main_terms)
+        model = ols(formula, data=df).fit()
+        table = sm.stats.anova_lm(model, typ=2)
+
     ss_resid = float(table.loc["Residual", "sum_sq"]) if "Residual" in table.index else 1e-8
 
     terms: dict[str, Any] = {}
@@ -88,6 +114,7 @@ def fit_multiway_anova(df: pd.DataFrame, target_col: str = "cESA") -> dict[str, 
         "formula": formula,
         "r_squared": round(float(model.rsquared), 4),
         "terms": terms,
+        "dropped_terms": dropped,
     }
 
 
@@ -135,18 +162,21 @@ def compute_shapley_variance_attribution(
 def mine_aggree_qualitative_cases(
     pred_dir: str | Path = "outputs/predictions",
     n_cases: int = 15,
+    tag: str = "standard",
 ) -> list[dict[str, Any]]:
-    """Mine OOD FLORES-200 segments where BLEU and chrF/cESA disagree most strongly."""
+    """Mine OOD FLORES-200 segments where BLEU and chrF/cESA disagree most strongly for a given run tag."""
     root = Path(pred_dir)
-    jsonl_files = sorted(root.glob("*/*_flores_ood.jsonl"))
+    jsonl_files = sorted(root.glob(f"*/*_flores_ood_{tag}.jsonl"))
+    if len(jsonl_files) < 2:
+        jsonl_files = sorted(root.glob("*/*_flores_ood*.jsonl"))
     if len(jsonl_files) < 2:
         return []
 
     lex = LexicalEvaluator(include_spbleu=False)
     sys_a_recs = load_predictions_jsonl(jsonl_files[0])
     sys_b_recs = load_predictions_jsonl(jsonl_files[-1])
-    sys_a_name = jsonl_files[0].stem.replace("_flores_ood", "")
-    sys_b_name = jsonl_files[-1].stem.replace("_flores_ood", "")
+    sys_a_name = jsonl_files[0].stem.replace(f"_flores_ood_{tag}", "").replace("_flores_ood", "")
+    sys_b_name = jsonl_files[-1].stem.replace(f"_flores_ood_{tag}", "").replace("_flores_ood", "")
 
     cases: list[dict[str, Any]] = []
     for ra, rb in zip(sys_a_recs, sys_b_recs):

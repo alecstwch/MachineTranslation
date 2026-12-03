@@ -46,6 +46,7 @@ class SplitSizes:
 
 MODE_SIZES: dict[str, SplitSizes] = {
     "smoke": SplitSizes(d1=400, d2=200, d3=100, indomain_test=50, flores_limit=50),
+    "medium": SplitSizes(d1=6_000, d2=3_000, d3=1_500, indomain_test=250, flores_limit=250),
     "full": SplitSizes(d1=30_000, d2=15_000, d3=7_500, indomain_test=500, flores_limit=None),
 }
 
@@ -352,69 +353,155 @@ def build_d1_d2_d3_from_pools(
     return datasets_dict, indomain_test
 
 
+def _download_opus_moses_pairs(
+    url: str,
+    provenance: str,
+    cache_dir: Path,
+    max_rows: int,
+) -> list[dict[str, str]]:
+    """Download and cache an official OPUS Moses `bg-ro.txt.zip` archive and extract parallel lines."""
+    import io
+    import zipfile
+
+    import requests
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = cache_dir / f"{provenance}_bg_ro.zip"
+    if not zip_path.exists():
+        logger.info("Downloading official OPUS archive %s -> %s", url, zip_path)
+        resp = requests.get(url, timeout=60, stream=True)
+        resp.raise_for_status()
+        with zip_path.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    fh.write(chunk)
+
+    rows: list[dict[str, str]] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        bg_name = next((n for n in names if n.endswith(".bg")), None)
+        ro_name = next((n for n in names if n.endswith(".ro")), None)
+        if not bg_name or not ro_name:
+            raise RuntimeError(f"OPUS zip {zip_path} missing .bg/.ro files: {names}")
+        with io.TextIOWrapper(zf.open(bg_name), encoding="utf-8", errors="replace") as f_bg, \
+             io.TextIOWrapper(zf.open(ro_name), encoding="utf-8", errors="replace") as f_ro:
+            for s, t in zip(f_bg, f_ro):
+                s_c, t_c = s.strip(), t.strip()
+                if s_c and t_c:
+                    rows.append({"src": s_c, "tgt": t_c, "provenance": provenance})
+                if len(rows) >= max_rows:
+                    break
+    return rows
+
+
 def load_bg_ro_pools_hf(
     *,
     max_opus_raw: int = 80_000,
     max_clean_extra: int = 30_000,
     seed: int = 42,
+    cache_root: str | Path = "data/raw_cache",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Download Bulgarian->Romanian parallel pools from HuggingFace with graceful fallbacks."""
+    """Download genuine Bulgarian->Romanian parallel pools (OPUS OpenSubtitles/QED + HF Europarl).
+
+    Caches downloaded OPUS archives under `data/raw_cache/opus/` so subsequent runs are instant.
+    """
     from datasets import load_dataset
 
+    cache_dir = Path(cache_root) / "opus"
     opus_rows: list[dict[str, str]] = []
-    for ds_id, cfg, prov in [
-        ("Helsinki-NLP/opus-100", "bg-ro", "opus100"),
-        ("Helsinki-NLP/open_subtitles", "bg-ro", "opus_subtitles"),
+    for url, prov in [
+        ("https://object.pouta.csc.fi/OPUS-QED/v2.0a/moses/bg-ro.txt.zip", "opus_qed"),
+        ("https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/moses/bg-ro.txt.zip", "opus_subtitles"),
     ]:
+        if len(opus_rows) >= max_opus_raw:
+            break
         try:
-            ds = load_dataset(ds_id, cfg, split="train", streaming=True)
-            for row in ds:
-                tr = row.get("translation", {})
-                s, t = tr.get("bg", ""), tr.get("ro", "")
-                if s and t:
-                    opus_rows.append({"src": s, "tgt": t, "provenance": prov})
-                if len(opus_rows) >= max_opus_raw:
-                    break
-            if len(opus_rows) >= max_opus_raw // 2:
-                break
+            need = max_opus_raw - len(opus_rows)
+            fetched = _download_opus_moses_pairs(url, prov, cache_dir, max_rows=need)
+            opus_rows.extend(fetched)
+            logger.info("Loaded %d rows from %s (total opus=%d)", len(fetched), prov, len(opus_rows))
         except Exception as exc:
-            logger.warning("Could not load %s (%s): %s", ds_id, cfg, exc)
+            logger.warning("Could not load OPUS archive %s: %s", prov, exc)
 
     clean_rows: list[dict[str, str]] = []
-    for ds_id, cfg, prov in [
-        ("Helsinki-NLP/europarl", "bg-ro", "europarl"),
-        ("Helsinki-NLP/tatoeba_mt", "bul-ron", "tatoeba"),
-    ]:
-        try:
-            ds = load_dataset(ds_id, cfg, split="train", streaming=True)
-            for row in ds:
-                tr = row.get("translation", row)
-                s = tr.get("bg") or tr.get("sourceString") or ""
-                t = tr.get("ro") or tr.get("targetString") or ""
-                if s and t:
-                    clean_rows.append({"src": s, "tgt": t, "provenance": prov})
-                if len(clean_rows) >= max_clean_extra:
-                    break
-        except Exception as exc:
-            logger.warning("Could not load clean corpus %s (%s): %s", ds_id, cfg, exc)
+    try:
+        ds = load_dataset("Helsinki-NLP/europarl", "bg-ro", split="train", streaming=True)
+        for row in ds:
+            tr = row.get("translation", row)
+            s = tr.get("bg") or ""
+            t = tr.get("ro") or ""
+            if s and t:
+                clean_rows.append({"src": str(s), "tgt": str(t), "provenance": "europarl"})
+            if len(clean_rows) >= max_clean_extra:
+                break
+        logger.info("Loaded %d rows from Helsinki-NLP/europarl (bg-ro)", len(clean_rows))
+    except Exception as exc:
+        logger.warning("Could not load Helsinki-NLP/europarl (bg-ro): %s", exc)
+
+    # If OPUS Moses archives were temporarily unreachable but Europarl succeeded, split Europarl
+    # cleanly so we still use 100% genuine human BG->RO sentences.
+    if len(opus_rows) < 100 and len(clean_rows) >= 500:
+        half = len(clean_rows) // 2
+        opus_rows = [{**r, "provenance": "europarl_raw_pool"} for r in clean_rows[:half]]
+        clean_rows = clean_rows[half:]
 
     set_all_seeds(seed)
     return pd.DataFrame(opus_rows), pd.DataFrame(clean_rows)
 
 
-def load_flores200_bg_ro(mode: str = "full") -> pd.DataFrame:
-    """Load FLORES-200 `devtest` (`bul_Cyrl` -> `ron_Latn`, 1,012 gold human pairs)."""
-    from datasets import load_dataset
+def load_flores200_bg_ro(
+    mode: str = "full",
+    cache_root: str | Path = "data/raw_cache",
+) -> pd.DataFrame:
+    """Load genuine FLORES-200 `devtest` (`bul_Cyrl` -> `ron_Latn`, 1,012 human OOD pairs).
 
-    ds = load_dataset("facebook/flores", "bul_Cyrl-ron_Latn", split="devtest", trust_remote_code=True)
+    Downloads and caches Meta's official ungated `flores200_dataset.tar.gz` archive under
+    `data/raw_cache/flores200/` so it works reliably on `datasets 4.x` without `.py` scripts.
+    """
+    import tarfile
+
+    import requests
+
+    flores_dir = Path(cache_root) / "flores200"
+    flores_dir.mkdir(parents=True, exist_ok=True)
+    bg_file = flores_dir / "bul_Cyrl.devtest"
+    ro_file = flores_dir / "ron_Latn.devtest"
+
+    if not (bg_file.exists() and ro_file.exists()):
+        tar_path = flores_dir / "flores200_dataset.tar.gz"
+        if not tar_path.exists():
+            url = "https://dl.fbaipublicfiles.com/nllb/flores200_dataset.tar.gz"
+            logger.info("Downloading official Meta FLORES-200 archive -> %s", tar_path)
+            resp = requests.get(url, timeout=120, stream=True)
+            resp.raise_for_status()
+            with tar_path.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        fh.write(chunk)
+        with tarfile.open(tar_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if member.name.endswith("devtest/bul_Cyrl.devtest"):
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        bg_file.write_bytes(f.read())
+                elif member.name.endswith("devtest/ron_Latn.devtest"):
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        ro_file.write_bytes(f.read())
+
+    bg_lines = [ln.strip() for ln in bg_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ro_lines = [ln.strip() for ln in ro_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(bg_lines) != len(ro_lines) or len(bg_lines) == 0:
+        raise RuntimeError(f"FLORES-200 line mismatch: bg={len(bg_lines)} vs ro={len(ro_lines)}")
+
     rows = [
         {
             "id": f"flores_{i:04d}",
-            "domain": str(row.get("domain", "general")).lower(),
-            "src": str(row["sentence_bul_Cyrl"]),
-            "ref": str(row["sentence_ron_Latn"]),
+            "domain": "news",
+            "src": s,
+            "ref": r,
         }
-        for i, row in enumerate(ds)
+        for i, (s, r) in enumerate(zip(bg_lines, ro_lines))
     ]
     df = pd.DataFrame(rows)
     limit = MODE_SIZES[mode].flores_limit

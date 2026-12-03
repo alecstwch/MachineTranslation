@@ -21,7 +21,15 @@ if str(ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 
-from src.hardware import ensure_project_dirs, get_hardware_profile, gpu_lock, save_dual_eval_json, set_all_seeds
+from src.hardware import (
+    ensure_project_dirs,
+    get_cache_dir,
+    get_hardware_profile,
+    get_run_tag,
+    gpu_lock,
+    save_dual_eval_json,
+    set_all_seeds,
+)
 from src.wmt26_eval import LexicalEvaluator, load_predictions_jsonl
 from src.wmt26_meta import (
     compute_mpp,
@@ -38,29 +46,31 @@ logger = logging.getLogger(__name__)
 def main() -> None:
     """Run WMT26 Cross-Family Surrogate Gold Meta-Evaluation (Task 1 MPP, Task 2 PDP/SPA, Task 3 MCC, and Fig. 4 sweep)."""
     parser = argparse.ArgumentParser(description="WMT26 Cross-Family Surrogate Gold Meta-Evaluation")
-    parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
+    parser.add_argument("--mode", choices=["smoke", "medium", "full"], default="smoke")
     parser.add_argument("--tier", choices=["standard", "large"], default="standard")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument(
         "--surrogate-backend",
-        choices=["qwen36_local", "gemini_api", "mock_smoke"],
-        default="mock_smoke",
+        choices=["qwen36_local", "gemini_api", "hybrid_local", "mock_smoke"],
+        default="hybrid_local",
     )
     args = parser.parse_args()
 
     set_all_seeds(42)
     ensure_project_dirs(ROOT)
     profile = get_hardware_profile(gpu_id=args.gpu)
+    run_tag = get_run_tag(args.mode, profile, tier=args.tier)
+    cache_dir = get_cache_dir(ROOT, args.mode, tier=args.tier)
 
     pred_candidates = [
-        ("M1_L1_D2", ROOT / f"outputs/predictions/exp1_genetics/M1_L1_D2_flores_ood_{args.tier}.jsonl"),
-        ("M2_L1_D1", ROOT / f"outputs/predictions/exp3_data/M2_L1_D1_flores_ood_{args.tier}.jsonl"),
-        ("M2_L1_D3", ROOT / f"outputs/predictions/exp3_data/M2_L1_D3_flores_ood_{args.tier}.jsonl"),
-        ("M2_L3_D2", ROOT / f"outputs/predictions/exp2_learning/M2_L3_D2_flores_ood_{args.tier}.jsonl"),
-        ("M3_L1_D2", ROOT / f"outputs/predictions/exp1_genetics/M3_L1_D2_flores_ood_{args.tier}.jsonl"),
-        ("M3_L3_D3_H1", ROOT / f"outputs/predictions/exp4_m_x_l/M3_L3_D3_H1_flores_ood_{args.tier}.jsonl"),
+        ("M1_L1_D2", ROOT / f"outputs/predictions/exp1_genetics/M1_L1_D2_flores_ood_{run_tag}.jsonl"),
+        ("M2_L1_D1", ROOT / f"outputs/predictions/exp3_data/M2_L1_D1_flores_ood_{run_tag}.jsonl"),
+        ("M2_L1_D3", ROOT / f"outputs/predictions/exp3_data/M2_L1_D3_flores_ood_{run_tag}.jsonl"),
+        ("M2_L3_D2", ROOT / f"outputs/predictions/exp2_learning/M2_L3_D2_flores_ood_{run_tag}.jsonl"),
+        ("M3_L1_D2", ROOT / f"outputs/predictions/exp1_genetics/M3_L1_D2_flores_ood_{run_tag}.jsonl"),
+        ("M3_L3_D3_H1", ROOT / f"outputs/predictions/exp4_m_x_l/M3_L3_D3_H1_flores_ood_{run_tag}.jsonl"),
     ]
-    limit = 30 if args.mode == "smoke" else 200
+    limit = 30 if args.mode == "smoke" else (120 if args.mode == "medium" else 200)
     lex = LexicalEvaluator(include_spbleu=False)
     rng = np.random.default_rng(42)
 

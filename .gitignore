@@ -14,3 +14,8 @@ outputs/.gpu*.lock
 # OS & IDE
 .DS_Store
 Thumbs.db
+
+# Downloaded raw corpora archives, shared eval cache, and runtime pipeline logs
+data/raw_cache/
+outputs/cache/
+outputs/pipeline_*.log

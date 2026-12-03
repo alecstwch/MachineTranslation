@@ -151,7 +151,7 @@ def _train_peft_sft(
     set_all_seeds(FAIR_HPARAMS["seed"])
     out.mkdir(parents=True, exist_ok=True)
     max_steps = 10 if mode == "smoke" else -1
-    num_epochs = 1.0
+    num_epochs = 2.0 if mode == "medium" else 1.0
 
     with vram_safe_execution(f"train_{spec.slot}_{out.name}", gpu_id=profile.gpu_id):
         model, tokenizer = load_base_model_and_tokenizer(spec, profile)
@@ -181,10 +181,17 @@ def _train_peft_sft(
             ds = Dataset.from_pandas(rows[["src", "tgt"]].reset_index(drop=True))
 
             def _tok_seq2seq(batch: dict[str, list[str]]) -> dict[str, Any]:
-                """Tokenize Bulgarian source and Romanian target pairs for Seq2Seq (NLLB-200) training."""
+                """Tokenize Bulgarian source and Romanian target pairs for Seq2Seq (NLLB-200) training.
+
+                Masks target pad tokens with `-100` so cross-entropy loss ignores padding.
+                """
                 inputs = tokenizer(batch["src"], max_length=max_len, truncation=True, padding="max_length")
                 labels = tokenizer(text_target=batch["tgt"], max_length=max_len, truncation=True, padding="max_length")
-                inputs["labels"] = labels["input_ids"]
+                pad_id = tokenizer.pad_token_id
+                inputs["labels"] = [
+                    [(-100 if (pad_id is not None and tid == pad_id) else tid) for tid in seq]
+                    for seq in labels["input_ids"]
+                ]
                 return inputs
 
             tok_ds = ds.map(_tok_seq2seq, batched=True, remove_columns=ds.column_names)
@@ -213,7 +220,8 @@ def _train_peft_sft(
             )
         else:
             use_chat = spec.slot == "M3" and hasattr(tokenizer, "apply_chat_template")
-            texts: list[str] = []
+            prompt_only_texts: list[str] = []
+            full_texts: list[str] = []
             for _, r in rows.iterrows():
                 prompt_str = format_translation_prompt(
                     str(r["src"]), domain=str(r.get("domain", "general")), use_bridge=use_bridge
@@ -221,32 +229,48 @@ def _train_peft_sft(
                 tgt_str = str(r["tgt"])
                 if use_chat:
                     try:
-                        texts.append(
-                            tokenizer.apply_chat_template(
-                                [
-                                    {"role": "user", "content": prompt_str},
-                                    {"role": "assistant", "content": tgt_str},
-                                ],
-                                tokenize=False,
-                                add_generation_prompt=False,
-                            )
+                        p_chat = tokenizer.apply_chat_template(
+                            [{"role": "user", "content": prompt_str}],
+                            tokenize=False,
+                            add_generation_prompt=True,
                         )
+                        f_chat = tokenizer.apply_chat_template(
+                            [
+                                {"role": "user", "content": prompt_str},
+                                {"role": "assistant", "content": tgt_str},
+                            ],
+                            tokenize=False,
+                            add_generation_prompt=False,
+                        )
+                        prompt_only_texts.append(p_chat)
+                        full_texts.append(f_chat)
                         continue
                     except Exception:
                         pass
-                texts.append(f"{prompt_str} {tgt_str}{tokenizer.eos_token}")
-            ds = Dataset.from_dict({"text": texts})
+                prompt_only_texts.append(f"{prompt_str} ")
+                full_texts.append(f"{prompt_str} {tgt_str}{tokenizer.eos_token}")
+            ds = Dataset.from_dict({"prompt": prompt_only_texts, "text": full_texts})
 
             def _tok_causal(batch: dict[str, list[str]]) -> dict[str, Any]:
-                """Tokenize prompt+translation text and mask `<pad>` tokens with -100 so loss ignores padding."""
+                """Tokenize prompt+translation text and mask both prompt tokens and `<pad>` tokens with -100.
+
+                Computing loss strictly on Romanian target tokens prevents wasting >65% of gradient
+                updates memorizing the English instruction prompt.
+                """
                 enc = tokenizer(batch["text"], max_length=max_len, truncation=True, padding="max_length")
-                enc["labels"] = [
-                    [(-100 if m == 0 else tid) for tid, m in zip(ids, mask)]
-                    for ids, mask in zip(enc["input_ids"], enc["attention_mask"])
-                ]
+                p_enc = tokenizer(batch["prompt"], max_length=max_len, truncation=True, padding=False)
+                labels_out: list[list[int]] = []
+                for ids, mask, p_ids in zip(enc["input_ids"], enc["attention_mask"], p_enc["input_ids"]):
+                    p_len = min(len(p_ids), max(0, max_len - 4))
+                    row_labels = [
+                        (-100 if (idx < p_len or m == 0) else tid)
+                        for idx, (tid, m) in enumerate(zip(ids, mask))
+                    ]
+                    labels_out.append(row_labels)
+                enc["labels"] = labels_out
                 return enc
 
-            tok_ds = ds.map(_tok_causal, batched=True, remove_columns=["text"])
+            tok_ds = ds.map(_tok_causal, batched=True, remove_columns=["prompt", "text"])
             args = TrainingArguments(
                 output_dir=str(out),
                 per_device_train_batch_size=profile.default_per_device_batch_size,
@@ -327,6 +351,85 @@ def train_recipe_L2_curriculum_qlora(
     )
 
 
+def _run_orpo_phase_b(
+    spec: ModelSpec,
+    profile: HardwareProfile,
+    adapter_dir: Path,
+    pref_pairs: list[dict[str, str]],
+    *,
+    mode: str = "smoke",
+    beta: float = 0.1,
+) -> dict[str, Any]:
+    """Execute reference-free Phase B ORPO (Odds-Ratio Preference Optimization) on `L3` LoRA weights.
+
+    Minimizes `L_SFT(chosen) + beta * (-log(sigmoid(log_odds(chosen) - log_odds(rejected))))`
+    at `lr = 5e-5` without duplicating a reference model in VRAM.
+    """
+    import torch
+    import torch.nn.functional as F
+    from peft import PeftModel, prepare_model_for_kbit_training
+
+    if not pref_pairs:
+        return {"orpo_steps": 0, "orpo_loss": None}
+
+    max_orpo_steps = 8 if mode == "smoke" else (32 if mode == "medium" else 64)
+    step_pairs = pref_pairs[:max_orpo_steps]
+    max_len = FAIR_HPARAMS["max_seq_length"]
+    losses: list[float] = []
+
+    with vram_safe_execution(f"orpo_{spec.slot}_{adapter_dir.name}", gpu_id=profile.gpu_id):
+        base_model, tokenizer = load_base_model_and_tokenizer(spec, profile)
+        if profile.use_4bit_default and profile.device.startswith("cuda"):
+            base_model = prepare_model_for_kbit_training(base_model)
+        model = PeftModel.from_pretrained(base_model, str(adapter_dir), is_trainable=True)
+        model.train()
+
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(trainable_params, lr=FAIR_HPARAMS["preference_learning_rate"])
+
+        def _seq_avg_logp(prompt_txt: str, target_txt: str) -> torch.Tensor:
+            """Compute length-normalized log-probability of `target_txt` given `prompt_txt`."""
+            if spec.arch_type == "seq2seq":
+                enc = tokenizer(prompt_txt, return_tensors="pt", truncation=True, max_length=max_len).to(model.device)
+                lbl = tokenizer(text_target=target_txt, return_tensors="pt", truncation=True, max_length=max_len)["input_ids"].to(model.device)
+                if tokenizer.pad_token_id is not None:
+                    lbl = lbl.masked_fill(lbl == tokenizer.pad_token_id, -100)
+                out = model(**enc, labels=lbl)
+                return -out.loss
+            full = f"{prompt_txt} {target_txt}{tokenizer.eos_token or ''}"
+            enc = tokenizer(full, return_tensors="pt", truncation=True, max_length=max_len).to(model.device)
+            p_len = len(tokenizer(prompt_txt, truncation=True, max_length=max_len)["input_ids"])
+            labels = enc["input_ids"].clone()
+            labels[:, : min(p_len, max(0, labels.shape[1] - 2))] = -100
+            out = model(**enc, labels=labels)
+            return -out.loss
+
+        for pair in step_pairs:
+            optimizer.zero_grad(set_to_none=True)
+            lp_chosen = _seq_avg_logp(pair["prompt"], pair["chosen"])
+            lp_rejected = _seq_avg_logp(pair["prompt"], pair["rejected"])
+            # Odds ratio: log(p / (1 - p)) = lp - log(1 - exp(lp))
+            eps = 1e-6
+            odds_chosen = lp_chosen - torch.log1p(-torch.exp(torch.clamp(lp_chosen, max=-eps)))
+            odds_rejected = lp_rejected - torch.log1p(-torch.exp(torch.clamp(lp_rejected, max=-eps)))
+            or_loss = -F.logsigmoid(odds_chosen - odds_rejected)
+            loss = (-lp_chosen) + beta * or_loss
+            if torch.isfinite(loss):
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable_params, FAIR_HPARAMS["max_grad_norm"])
+                optimizer.step()
+                losses.append(float(loss.detach().cpu().item()))
+
+        model.save_pretrained(str(adapter_dir))
+        del optimizer, model, base_model, tokenizer
+        flush_vram(f"orpo_{spec.slot}_done", gpu_id=profile.gpu_id)
+
+    return {
+        "orpo_steps": len(losses),
+        "orpo_loss": round(float(sum(losses) / max(1, len(losses))), 4) if losses else None,
+    }
+
+
 def train_recipe_L3_intermediate_state_and_alignment(
     spec: ModelSpec,
     profile: HardwareProfile,
@@ -337,7 +440,7 @@ def train_recipe_L3_intermediate_state_and_alignment(
     mode: str = "smoke",
     force: bool = False,
 ) -> dict[str, Any]:
-    """L3: Phase A Intermediate Morpho-Syntactic State SFT + Phase B ORPO/DPO Preference Alignment."""
+    """L3: Phase A Intermediate Morpho-Syntactic State SFT + Phase B ORPO Preference Alignment."""
     out = Path(output_dir)
     if checkpoint_exists(out) and not force:
         return {"reused": True, "output_dir": str(out)}
@@ -355,11 +458,85 @@ def train_recipe_L3_intermediate_state_and_alignment(
         force=force,
     )
     pref_pairs = build_orpo_preference_pairs(
-        ordered.head(32 if mode == "smoke" else min(500, len(ordered))),
+        ordered.head(32 if mode == "smoke" else (128 if mode == "medium" else min(500, len(ordered)))),
         l1_rejected=l1_rejected,
     )
     sft_res["preference_pairs_prepared"] = len(pref_pairs)
+    orpo_meta = _run_orpo_phase_b(spec, profile, out, pref_pairs, mode=mode)
+    sft_res.update(orpo_meta)
     return sft_res
+
+
+_PREAMBLE_PREFIXES: tuple[str, ...] = (
+    "here are",
+    "here is",
+    "sure,",
+    "sure!",
+    "translation:",
+    "romanian:",
+    "corrected romanian",
+    "the draft translation",
+    "the translation is",
+    "note:",
+    "explanation:",
+)
+
+
+def _extract_clean_translation(raw_text: str) -> str:
+    """Strip conversational English preambles and bullet markers from chat-LLM outputs."""
+    lines = [ln.strip().lstrip("*-•> ").strip().strip('"').strip("'") for ln in raw_text.splitlines() if ln.strip()]
+    non_preamble = [
+        ln for ln in lines
+        if not ln.lower().startswith(_PREAMBLE_PREFIXES)
+    ]
+    return (non_preamble or lines or [""])[0]
+
+
+def _apply_conservative_refinement_gate(src: str, draft: str, candidate: str) -> tuple[str, bool]:
+    """Conservative H1 acceptance gate: reject Pass-2 edits that reply in English, leak Cyrillic, or truncate.
+
+    Returns `(final_text, accepted_flag)`.
+    """
+    cand = candidate.strip()
+    if not cand:
+        return draft, False
+    low = cand.lower()
+    if any(low.startswith(p) for p in _PREAMBLE_PREFIXES):
+        return draft, False
+    # Reject if Pass-2 introduced new Cyrillic characters absent in draft
+    draft_cyr = sum(1 for ch in draft if "\u0400" <= ch <= "\u04ff")
+    cand_cyr = sum(1 for ch in cand if "\u0400" <= ch <= "\u04ff")
+    if cand_cyr > draft_cyr:
+        return draft, False
+    # Reject severe truncation (>45% shorter than draft) or runaway verbosity (>1.85x)
+    draft_w = max(1, len(draft.split()))
+    cand_w = len(cand.split())
+    if cand_w < max(2, int(0.55 * draft_w)) or cand_w > max(12, int(1.85 * draft_w)):
+        return draft, False
+    return cand, True
+
+
+def _rerank_seq2seq_beams(src: str, candidates: Sequence[str]) -> str:
+    """Pick the cleanest NLLB-200 beam candidate using number preservation, zero Cyrillic, and length ratio."""
+    if not candidates:
+        return ""
+    src_nums = set(re.findall(r"\b\d+(?:[.,]\d+)*\b", src))
+    src_w = max(1, len(src.split()))
+    best_cand = candidates[0]
+    best_score = -1e9
+    for rank, cand in enumerate(candidates):
+        c = cand.strip()
+        if not c:
+            continue
+        cyr_leaks = sum(1 for ch in c if "\u0400" <= ch <= "\u04ff")
+        cand_nums = set(re.findall(r"\b\d+(?:[.,]\d+)*\b", c))
+        missing_nums = len(src_nums - cand_nums)
+        len_penalty = abs(len(c.split()) / src_w - 1.05)
+        score = -0.15 * rank - 3.0 * cyr_leaks - 2.0 * missing_nums - 0.5 * len_penalty
+        if score > best_score:
+            best_score = score
+            best_cand = c
+    return best_cand
 
 
 def generate_translations(
@@ -373,7 +550,7 @@ def generate_translations(
     use_harness: bool = False,
     max_new_tokens: int = 128,
 ) -> list[dict[str, Any]]:
-    """Batched VRAM-safe translation generation with optional H1 2-Pass Self-Refinement Harness."""
+    """Left-padded mini-batch VRAM-safe translation generation with architecture-native H1 Harness."""
     import torch
     from peft import PeftModel
 
@@ -394,117 +571,175 @@ def generate_translations(
             records = []
     start_idx = len(records)
 
+    # Choose hardware-safe inference batch size (auto-backs off to 1 on OOM)
+    low_vram = profile.vram_gb <= 12.5
+    if spec.arch_type == "seq2seq":
+        batch_size = 8 if use_harness else 16
+    elif spec.slot == "M2":
+        batch_size = 4 if low_vram else 16
+    else:  # M3 Gemma-4 multimodal
+        batch_size = 2 if low_vram else 8
+
     with vram_safe_execution(f"infer_{spec.slot}", gpu_id=profile.gpu_id):
         model, tokenizer = load_base_model_and_tokenizer(spec, profile)
         if adapter_dir is not None and checkpoint_exists(adapter_dir):
             model = PeftModel.from_pretrained(model, str(adapter_dir))
         model.eval()
+        if spec.arch_type != "seq2seq":
+            tokenizer.padding_side = "left"
+            if tokenizer.pad_token_id is None:
+                tokenizer.pad_token = tokenizer.eos_token
 
-        total_rows = len(test_df)
+        rows_df = test_df.reset_index(drop=True)
+        total_rows = len(rows_df)
         t_start = time.perf_counter()
         out_name = out_path.name
-        for i, row in test_df.reset_index(drop=True).iterrows():
-            if i < start_idx:
-                continue
-            src = str(row["src"])
-            ref = str(row.get("ref", row.get("tgt", "")))
-            domain = str(row.get("domain", "general"))
-            seg_id = str(row.get("id", f"seg_{i:04d}"))
+
+        idx = start_idx
+        cur_bs = batch_size
+        while idx < total_rows:
+            chunk = rows_df.iloc[idx : min(total_rows, idx + cur_bs)]
+            srcs = [str(r["src"]) for _, r in chunk.iterrows()]
+            refs = [str(r.get("ref", r.get("tgt", ""))) for _, r in chunk.iterrows()]
+            domains = [str(r.get("domain", "general")) for _, r in chunk.iterrows()]
+            seg_ids = [str(r.get("id", f"seg_{idx + j:04d}")) for j, (_, r) in enumerate(chunk.iterrows())]
             t0 = time.perf_counter()
 
-            if spec.arch_type == "seq2seq":
-                enc = tokenizer(src, return_tensors="pt", truncation=True, max_length=256).to(model.device)
-                forced_bos = tokenizer.convert_tokens_to_ids(spec.tgt_lang)
-                with torch.no_grad():
-                    out_ids = model.generate(**enc, forced_bos_token_id=forced_bos, max_new_tokens=max_new_tokens)
-                hyp = tokenizer.decode(out_ids[0], skip_special_tokens=True).strip()
-                inter_state = None
-            else:
-                prompt = format_translation_prompt(src, domain=domain, use_bridge=use_intermediate_bridge)
-                if spec.slot == "M3" and hasattr(tokenizer, "apply_chat_template"):
-                    try:
-                        prompt = tokenizer.apply_chat_template(
-                            [{"role": "user", "content": prompt}],
-                            tokenize=False,
-                            add_generation_prompt=True,
-                        )
-                    except Exception:
-                        pass
-                enc = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=256).to(model.device)
-                with torch.no_grad():
-                    out_ids = model.generate(
-                        **enc,
-                        max_new_tokens=max_new_tokens,
-                        do_sample=False,
-                        repetition_penalty=1.15,
-                        pad_token_id=tokenizer.pad_token_id,
-                    )
-                gen_only = out_ids[0][enc["input_ids"].shape[1] :]
-                decoded_hyp = tokenizer.decode(gen_only, skip_special_tokens=True).strip() if len(gen_only) > 0 else ""
-                lines = [ln.strip().lstrip("*-•> ").strip() for ln in decoded_hyp.splitlines() if ln.strip()]
-                non_preamble = [
-                    ln for ln in lines
-                    if not ln.lower().startswith(("here are", "here is", "sure,", "translation:", "romanian:"))
-                ]
-                hyp = (non_preamble or lines or [""])[0]
-                inter_state = extract_morpho_syntactic_bridge(src) if use_intermediate_bridge else None
-
-                if use_harness:
-                    draft = hyp
-                    audit_prompt = (
-                        f"Review this Bulgarian->Romanian translation for (1) omitted clauses/numbers, "
-                        f"(2) untranslated Cyrillic characters, and (3) Romanian grammar/agreement.\n"
-                        f"Source (BG): {src}\nDraft (RO): {draft}\nCorrected Romanian translation:"
-                    )
-                    if spec.slot == "M3" and hasattr(tokenizer, "apply_chat_template"):
-                        try:
-                            audit_prompt = tokenizer.apply_chat_template(
-                                [{"role": "user", "content": audit_prompt}],
-                                tokenize=False,
-                                add_generation_prompt=True,
-                            )
-                        except Exception:
-                            pass
-                    enc2 = tokenizer(audit_prompt, return_tensors="pt", truncation=True, max_length=320).to(model.device)
+            try:
+                if spec.arch_type == "seq2seq":
+                    enc = tokenizer(srcs, return_tensors="pt", truncation=True, max_length=256, padding=True).to(model.device)
+                    forced_bos = tokenizer.convert_tokens_to_ids(spec.tgt_lang)
                     with torch.no_grad():
-                        out2 = model.generate(
-                            **enc2,
+                        if use_harness:
+                            n_beams = 4
+                            out_ids = model.generate(
+                                **enc,
+                                forced_bos_token_id=forced_bos,
+                                max_new_tokens=max_new_tokens,
+                                num_beams=n_beams,
+                                num_return_sequences=n_beams,
+                            )
+                            decoded_all = tokenizer.batch_decode(out_ids, skip_special_tokens=True)
+                            hyps = [
+                                _rerank_seq2seq_beams(srcs[j], decoded_all[j * n_beams : (j + 1) * n_beams])
+                                for j in range(len(srcs))
+                            ]
+                            inter_states = ["beam4_reranked" for _ in srcs]
+                        else:
+                            out_ids = model.generate(
+                                **enc,
+                                forced_bos_token_id=forced_bos,
+                                max_new_tokens=max_new_tokens,
+                            )
+                            hyps = [t.strip() for t in tokenizer.batch_decode(out_ids, skip_special_tokens=True)]
+                            inter_states = [None for _ in srcs]
+                else:
+                    prompts: list[str] = []
+                    for s, dom in zip(srcs, domains):
+                        p = format_translation_prompt(s, domain=dom, use_bridge=use_intermediate_bridge)
+                        if spec.slot == "M3" and hasattr(tokenizer, "apply_chat_template"):
+                            try:
+                                p = tokenizer.apply_chat_template(
+                                    [{"role": "user", "content": p}],
+                                    tokenize=False,
+                                    add_generation_prompt=True,
+                                )
+                            except Exception:
+                                pass
+                        prompts.append(p)
+
+                    enc = tokenizer(prompts, return_tensors="pt", truncation=True, max_length=256, padding=True).to(model.device)
+                    in_len = enc["input_ids"].shape[1]
+                    with torch.no_grad():
+                        out_ids = model.generate(
+                            **enc,
                             max_new_tokens=max_new_tokens,
                             do_sample=False,
                             repetition_penalty=1.15,
                             pad_token_id=tokenizer.pad_token_id,
                         )
-                    gen2 = out2[0][enc2["input_ids"].shape[1] :]
-                    decoded_ref = tokenizer.decode(gen2, skip_special_tokens=True).strip() if len(gen2) > 0 else ""
-                    refined = (decoded_ref.splitlines() or [draft])[0]
-                    inter_state = f"Draft: {draft}"
-                    hyp = refined or draft
+                    hyps = []
+                    for j in range(len(srcs)):
+                        gen_only = out_ids[j][in_len:]
+                        dec = tokenizer.decode(gen_only, skip_special_tokens=True).strip() if len(gen_only) > 0 else ""
+                        hyps.append(_extract_clean_translation(dec))
+                    inter_states = [
+                        (extract_morpho_syntactic_bridge(s) if use_intermediate_bridge else None)
+                        for s in srcs
+                    ]
 
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            records.append(
-                {
-                    "id": seg_id,
-                    "domain": domain,
-                    "src": src,
-                    "hyp": hyp,
-                    "ref": ref,
-                    "intermediate_state": inter_state,
-                    "latency_ms": latency_ms,
-                }
-            )
-            done = i + 1
-            if done == 1 or done % 5 == 0 or done == total_rows:
-                if done % 5 == 0 or done == total_rows:
-                    save_predictions_jsonl(records, out_path)
-                elapsed = time.perf_counter() - t_start
-                processed = max(1, done - start_idx)
-                rate = elapsed / processed
-                eta = rate * (total_rows - done)
-                print(
-                    f"[infer:{out_name}] {done}/{total_rows} ({100.0 * done / max(total_rows, 1):.0f}%) | "
-                    f"elapsed={elapsed:.1f}s | ETA={eta:.1f}s",
-                    flush=True,
+                    if use_harness:
+                        drafts = list(hyps)
+                        audit_prompts: list[str] = []
+                        for s, d in zip(srcs, drafts):
+                            ap = (
+                                f"Proofread this Bulgarian->Romanian translation for (1) omitted numbers/clauses, "
+                                f"(2) untranslated Cyrillic characters, and (3) Romanian grammar.\n"
+                                f"Output ONLY the single corrected Romanian translation with no preamble or explanation.\n"
+                                f"Source (BG): {s}\nDraft (RO): {d}\nCorrected Romanian translation:"
+                            )
+                            if spec.slot == "M3" and hasattr(tokenizer, "apply_chat_template"):
+                                try:
+                                    ap = tokenizer.apply_chat_template(
+                                        [{"role": "user", "content": ap}],
+                                        tokenize=False,
+                                        add_generation_prompt=True,
+                                    )
+                                except Exception:
+                                    pass
+                            audit_prompts.append(ap)
+                        enc2 = tokenizer(audit_prompts, return_tensors="pt", truncation=True, max_length=320, padding=True).to(model.device)
+                        in_len2 = enc2["input_ids"].shape[1]
+                        with torch.no_grad():
+                            out2 = model.generate(
+                                **enc2,
+                                max_new_tokens=max_new_tokens,
+                                do_sample=False,
+                                repetition_penalty=1.15,
+                                pad_token_id=tokenizer.pad_token_id,
+                            )
+                        refined_hyps: list[str] = []
+                        new_states: list[str | None] = []
+                        for j, (s, d) in enumerate(zip(srcs, drafts)):
+                            gen2 = out2[j][in_len2:]
+                            dec2 = tokenizer.decode(gen2, skip_special_tokens=True).strip() if len(gen2) > 0 else ""
+                            cand = _extract_clean_translation(dec2)
+                            final_h, accepted = _apply_conservative_refinement_gate(s, d, cand)
+                            refined_hyps.append(final_h)
+                            new_states.append(f"Draft: {d} | accepted={accepted}")
+                        hyps = refined_hyps
+                        inter_states = new_states
+            except RuntimeError as oom_exc:
+                if "out of memory" in str(oom_exc).lower() and cur_bs > 1:
+                    logger.warning("CUDA OOM at batch_size=%d; backing off to batch_size=1.", cur_bs)
+                    cur_bs = 1
+                    flush_vram("infer_oom_backoff", gpu_id=profile.gpu_id)
+                    continue
+                raise
+
+            per_item_ms = round(((time.perf_counter() - t0) * 1000.0) / max(1, len(srcs)), 2)
+            for seg_id, dom, s, h, r, st in zip(seg_ids, domains, srcs, hyps, refs, inter_states):
+                records.append(
+                    {
+                        "id": seg_id,
+                        "domain": dom,
+                        "src": s,
+                        "hyp": h,
+                        "ref": r,
+                        "intermediate_state": st,
+                        "latency_ms": per_item_ms,
+                    }
                 )
+            idx += len(srcs)
+            save_predictions_jsonl(records, out_path)
+            elapsed = time.perf_counter() - t_start
+            processed = max(1, idx - start_idx)
+            eta = (elapsed / processed) * (total_rows - idx)
+            print(
+                f"[infer:{out_name}] {idx}/{total_rows} ({100.0 * idx / max(total_rows, 1):.0f}%) | "
+                f"bs={cur_bs} | elapsed={elapsed:.1f}s | ETA={eta:.1f}s",
+                flush=True,
+            )
 
         del model, tokenizer
         flush_vram(f"infer_{spec.slot}_done", gpu_id=profile.gpu_id)
